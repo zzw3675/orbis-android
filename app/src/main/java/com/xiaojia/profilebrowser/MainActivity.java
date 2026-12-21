@@ -48,7 +48,7 @@ public class MainActivity extends Activity {
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView title = ui.bold(this, "Orbis", 23, ui.text);
+        TextView title = ui.bold(this, "Ova", 23, ui.text);
         titles.addView(title);
         TextView sub = ui.tv(this, "多账号隔离浏览器 · 每环境独立登录态与节点 IP", 12, ui.sub);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -228,7 +228,7 @@ public class MainActivity extends Activity {
         ui.pad(msg, this, 20, 14, 20, 18);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
-            .setView(ui.dialogShell(this, "Orbis · 多账号隔离浏览器 v0.4", msg,
+            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.1", msg,
                 ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
             .create();
         holder[0] = dlg;

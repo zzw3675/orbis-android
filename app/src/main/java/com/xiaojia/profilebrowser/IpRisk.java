@@ -186,7 +186,7 @@ public class IpRisk {
             (px == null ? new java.net.URL(url).openConnection()
                         : new java.net.URL(url).openConnection(px));
         c.setConnectTimeout(6000); c.setReadTimeout(6000);
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Orbis");
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Ova");
         c.setRequestProperty("Accept", "application/json,text/plain,*/*");
         int code = c.getResponseCode();
         InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();

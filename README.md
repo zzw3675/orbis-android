@@ -1,8 +1,10 @@
-# Orbis · 多账号隔离浏览器（安卓版）v0.4
+# Ova · 多账号隔离浏览器（安卓版）v0.4.1
 
 [电脑版隔离浏览器](https://github.com/zzw3675/xiaojia-profile-browser)的安卓版：
-管理台 + 多环境 + 每环境独立节点 IP。每个环境一个独立世界、各自一条轨道，
-登录态与出口 IP 互不干扰。
+管理台 + 多环境 + 每环境独立节点 IP。Ova（欧瓦）：一个环境一个独立
+小世界，登录态与出口 IP 互不干扰。
+（v0.4.1 由 Orbis 改名为 Ova 并换极简图标；仓库名仍为 orbis-android，
+避免已有链接失效。）
 
 ## 功能
 - **环境隔离**：每环境独立进程 + 独立 WebView 数据目录，Cookie/登录态互不
@@ -40,7 +42,7 @@
 
 ## 与电脑版的关系
 电脑版 [xiaojia-profile-browser](https://github.com/zzw3675/xiaojia-profile-browser)
-是真 Chrome 多环境管理台；Orbis 是同一思路的安卓实现，底子是 WebView，
+是真 Chrome 多环境管理台；Ova 是同一思路的安卓实现，底子是 WebView，
 隔离靠独立进程+数据目录，节点链接与电脑版通用（同一套链接两边粘）。
 
 ## 实现方式
@@ -140,3 +142,11 @@ debug.keystore 不存在时脚本自动生成。
   Gemini/Grok/豆包/Cue/自定义，按已有环境动态生成带数量），点哪个只出哪个
   平台的环境，可与分组筛选、搜索组合。
 - 包名不变（com.xiaojia.profilebrowser），覆盖安装保留环境数据。
+
+## v0.4.1
+- 改名 **Ova**（欧瓦：一个环境一个独立小世界），副名「多账号隔离浏览器」
+  保留；应用内标题/关于页同步。原名 Orbis 太绕口，换极简名。
+- 新极简图标：深绿底 + 白色开口 O 环 + 一点（自适应图标矢量 +
+  各密度 mipmap + 圆形图标），替换旧的三轨道复杂图标。
+- 包名不变（com.xiaojia.profilebrowser），覆盖安装保留环境数据；
+  仓库名仍为 orbis-android，避免已有链接失效。

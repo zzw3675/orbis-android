@@ -2,27 +2,9 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <!-- 三条轨道：每环境一个独立世界 -->
-    <group android:rotation="-25" android:pivotX="54" android:pivotY="54">
-        <path android:pathData="M24,54a30,12 0 1,0 60,0a30,12 0 1,0 -60,0"
-            android:strokeColor="#5EEAD4" android:strokeWidth="1.6" android:fillColor="#00000000"/>
-    </group>
-    <group android:rotation="35" android:pivotX="54" android:pivotY="54">
-        <path android:pathData="M24,54a30,12 0 1,0 60,0a30,12 0 1,0 -60,0"
-            android:strokeColor="#93C5FD" android:strokeWidth="1.6" android:fillColor="#00000000"/>
-    </group>
-    <group android:rotation="90" android:pivotX="54" android:pivotY="54">
-        <path android:pathData="M24,54a30,12 0 1,0 60,0a30,12 0 1,0 -60,0"
-            android:strokeColor="#F5C66B" android:strokeWidth="1.6" android:fillColor="#00000000"/>
-    </group>
-    <!-- 核心 -->
-    <path android:pathData="M54,45a9,9 0 1,0 0.1,0z" android:fillColor="#E8A83E"/>
-    <path android:pathData="M50.5,49.5a2.2,2.2 0 1,0 0.1,0z" android:fillColor="#FFE7B0"/>
-    <!-- 轨道上的行星 -->
-    <path android:pathData="M81,42a3.4,3.4 0 1,0 0.1,0z" android:fillColor="#5EEAD4"
-        android:strokeColor="#FFFFFF" android:strokeWidth="0.8"/>
-    <path android:pathData="M29,58a3.4,3.4 0 1,0 0.1,0z" android:fillColor="#93C5FD"
-        android:strokeColor="#FFFFFF" android:strokeWidth="0.8"/>
-    <path android:pathData="M64,31a3.4,3.4 0 1,0 0.1,0z" android:fillColor="#F5C66B"
-        android:strokeColor="#FFFFFF" android:strokeWidth="0.8"/>
+    <!-- Ova：白色开口 O 环 + 一点 -->
+    <path android:pathData="M62.0,38.8 A21,21 0 1,0 70.3,50.6"
+        android:strokeColor="#FFFFFF" android:strokeWidth="7.5"
+        android:strokeLineCap="butt" android:fillColor="#00000000"/>
+    <path android:pathData="M74,28.5a5.5,5.5 0 1,0 0.1,0z" android:fillColor="#FFFFFF"/>
 </vector>
