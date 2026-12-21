@@ -1,4 +1,4 @@
-# Ova · 多账号隔离浏览器（安卓版）v0.4.3
+# Ova · 多账号隔离浏览器（安卓版）v0.4.4
 
 [电脑版隔离浏览器](https://github.com/zzw3675/xiaojia-profile-browser)的安卓版：
 管理台 + 多环境 + 每环境独立节点 IP。Ova（欧瓦）：一个环境一个独立

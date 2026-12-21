@@ -26,6 +26,7 @@ public class BrowserActivity extends Activity {
     TextView verifyBtn; boolean verifying; String envName, envAccount;
     PermissionRequest pendingPerm;
     ValueCallback<Uri[]> fileCallback;
+    Uri captureUri;
     View customView; WebChromeClient.CustomViewCallback customCb;
     FrameLayout fullscreenBox;
     View topBar, addrBar, footBar, footLineView; TextView fullBtn;
@@ -219,11 +220,16 @@ public class BrowserActivity extends Activity {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = cb;
                 try {
-                    Intent i = params.createIntent();
-                    startActivityForResult(i, 1001);
+                    startActivityForResult(buildFileIntent(params), 1001);
                     return true;
                 } catch (Exception e) {
-                    fileCallback = null; toast("打不开文件选择"); return false;
+                    // 兜底：系统默认 intent 再试一次
+                    try {
+                        startActivityForResult(params.createIntent(), 1001);
+                        return true;
+                    } catch (Exception e2) {
+                        fileCallback = null; toast("打不开文件选择"); return false;
+                    }
                 }
             }
             @Override public void onShowCustomView(View view, CustomViewCallback cb) {
@@ -401,12 +407,94 @@ public class BrowserActivity extends Activity {
         }
         pendingPerm = null;
     }
+    /** 文件/图片选择：规范化 accept（扩展名转 MIME）、多选、拍照入口。
+        旧版直接用 params.createIntent() 且只读 data.getData()：
+        accept 是 .png 这类扩展名时类型无效打不开；多选或部分相册
+        只回 ClipData 时被当成取消，表现为不能发图片。 */
+    Intent buildFileIntent(WebChromeClient.FileChooserParams params) {
+        java.util.List<String> mimes = new java.util.ArrayList<>();
+        boolean wantImage = false;
+        String[] accept = params.getAcceptTypes();
+        if (accept != null) for (String a : accept) {
+            if (a == null) continue;
+            for (String t : a.split(",")) {
+                t = t.trim().toLowerCase(java.util.Locale.ROOT);
+                if (t.isEmpty()) continue;
+                if (t.startsWith(".")) {
+                    String m = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(t.substring(1));
+                    if (m != null) t = m; else continue;
+                }
+                if (!t.contains("/")) continue;
+                if (t.startsWith("image/") || t.equals("*/*")) wantImage = true;
+                if (!mimes.contains(t)) mimes.add(t);
+            }
+        }
+        if (mimes.isEmpty()) { mimes.add("*/*"); wantImage = true; }
+        Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+        pick.addCategory(Intent.CATEGORY_OPENABLE);
+        if (mimes.size() == 1) pick.setType(mimes.get(0));
+        else {
+            pick.setType("*/*");
+            pick.putExtra(Intent.EXTRA_MIME_TYPES,
+                mimes.toArray(new String[0]));
+        }
+        if (params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE)
+            pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // 拍照入口（accept 含图片时）：照片先落 MediaStore，回调给该 Uri
+        captureUri = null;
+        if (wantImage) {
+            try {
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+                    "ova_" + System.currentTimeMillis() + ".jpg");
+                cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                captureUri = getContentResolver().insert(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            } catch (Exception e) { captureUri = null; }
+            if (captureUri != null) {
+                Intent cam = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+                cam.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, captureUri);
+                cam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(pick, "选择图片或文件");
+                chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{cam});
+                return chooser;
+            }
+        }
+        return pick;
+    }
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
         if (code == 1001 && fileCallback != null) {
             Uri[] uris = null;
-            if (result == RESULT_OK && data != null && data.getData() != null)
-                uris = new Uri[]{data.getData()};
+            if (result == RESULT_OK) {
+                java.util.List<Uri> list = new java.util.ArrayList<>();
+                if (data != null && data.getClipData() != null) {
+                    android.content.ClipData cd = data.getClipData();
+                    for (int i = 0; i < cd.getItemCount(); i++)
+                        if (cd.getItemAt(i).getUri() != null)
+                            list.add(cd.getItemAt(i).getUri());
+                }
+                if (list.isEmpty() && data != null && data.getData() != null)
+                    list.add(data.getData());
+                // 拍照返回时 data 常为空，用预先建好的 MediaStore Uri
+                if (list.isEmpty() && captureUri != null) list.add(captureUri);
+                if (!list.isEmpty()) {
+                    for (Uri u : list) {
+                        try { getContentResolver().takePersistableUriPermission(u,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+                        catch (Exception e) { /* 临时授权足够上传 */ }
+                    }
+                    uris = list.toArray(new Uri[0]);
+                }
+            }
+            if (uris == null && captureUri != null) {
+                try { getContentResolver().delete(captureUri, null, null); }
+                catch (Exception e) {}
+            }
+            captureUri = null;
             fileCallback.onReceiveValue(uris);
             fileCallback = null;
         }
