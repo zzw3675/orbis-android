@@ -30,6 +30,7 @@ public class BrowserActivity extends Activity {
     FrameLayout fullscreenBox;
     View topBar, addrBar, footBar, footLineView; TextView fullBtn;
     boolean immersive;
+    int proxyGen; // 切换节点时递增，旧的启动线程结果作废
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -124,11 +125,12 @@ public class BrowserActivity extends Activity {
         fullTop.setContentDescription("全屏显示（藏上下栏）");
         fullTop.setOnClickListener(v -> toggleFullscreen(!immersive));
         bar.addView(fullTop);
-        TextView swap = ui.tv(this, "⇄", 20, ui.accent);
+        // 顶栏切换 = 切换环境（底栏「切IP」是切换节点，两者分工）
+        TextView swap = ui.tv(this, "▦", 19, ui.accent);
         swap.setGravity(Gravity.CENTER);
         swap.setBackground(ui.ripple(ui.accentSoft, 20, this));
         swap.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(this,42), ui.dp(this,42)));
-        swap.setContentDescription("切换环境（长按切下一个）");
+        swap.setContentDescription("切换环境（长按切下一个环境）");
         swap.setOnClickListener(v -> switchEnv());
         swap.setOnLongClickListener(v -> { switchNext(); return true; });
         bar.addView(swap);
@@ -239,7 +241,7 @@ public class BrowserActivity extends Activity {
             @Override public void onHideCustomView() { exitFullscreen(); }
         });
         root.addView(web);
-        // 底栏：验IP / 切换 / 刷新 / 更多（图标+文字）
+        // 底栏：验IP / 切IP（切换节点）/ 刷新 / 全屏 / 更多（图标+文字）
         View footLine = new View(this); footLineView = footLine;
         footLine.setBackgroundColor(ui.line);
         footLine.setLayoutParams(new LinearLayout.LayoutParams(
@@ -251,8 +253,10 @@ public class BrowserActivity extends Activity {
         ui.pad(foot, this, 8, 4, 8, 8);
         verifyBtn = footBtn(ui, "◎", "验IP", v -> verifyIp());
         foot.addView(verifyBtn);
-        View swapBtn = footBtn(ui, "⇄", "切换", v -> switchEnv());
-        swapBtn.setOnLongClickListener(v -> { switchNext(); return true; });
+        // 底栏切换 = 切换 IP/节点（顶栏 ▦ 才是切换环境）
+        View swapBtn = footBtn(ui, "⇅", "切IP", v -> switchNode());
+        swapBtn.setContentDescription("切换 IP / 节点（长按轮换下一个节点）");
+        swapBtn.setOnLongClickListener(v -> { rotateNode(); return true; });
         foot.addView(swapBtn);
         foot.addView(footBtn(ui, "↻", "刷新", v -> web.reload()));
         fullBtn = footBtn(ui, "⛶", "全屏", v -> toggleFullscreen(!immersive));
@@ -265,7 +269,7 @@ public class BrowserActivity extends Activity {
         setContentView(frame);
         setTitle(name == null ? "环境" : name);
 
-        setupProxyAndLoad(name);
+        setupProxyAndLoad(startUrl);
     }
     TextView toolBtn(Ui ui, String t, View.OnClickListener l) {
         TextView b = ui.tv(this, t, 21, ui.sub);
@@ -313,8 +317,8 @@ public class BrowserActivity extends Activity {
     }
     void moreMenu() {
         String[] items = envAccount.isEmpty()
-            ? new String[]{"全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"}
-            : new String[]{"复制账号", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"};
+            ? new String[]{"切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"}
+            : new String[]{"复制账号", "切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"};
         android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
         android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
             .setCustomTitle(ui.dialogHeader(this, envName,
@@ -322,6 +326,8 @@ public class BrowserActivity extends Activity {
             .setItems(items, (d, w) -> {
                 String item = items[w];
                 if ("复制账号".equals(item)) copyAccount();
+                else if ("切换 IP / 节点".equals(item)) switchNode();
+                else if ("切换环境".equals(item)) switchEnv();
                 else if ("全屏 / 退出全屏".equals(item)) toggleFullscreen(!immersive);
                 else if ("清缓存（保留登录态）".equals(item)) { web.clearCache(true); toast("缓存已清（登录态保留）"); }
                 else if ("复制当前网址".equals(item)) {
@@ -425,13 +431,101 @@ public class BrowserActivity extends Activity {
     }
     void toast(String m) { Toast.makeText(this, m, Toast.LENGTH_SHORT).show(); }
 
-    void setupProxyAndLoad(String name) {
-        String label = (name == null ? "环境" : name);
+    /** 当前节点在节点库里的名字；直连/手填代理/库外节点给对应说法。 */
+    String currentNodeLabel() {
         if (nodeLink != null && !nodeLink.trim().isEmpty()) {
-            setStatus("节点启动中…", ui.warn);
+            for (Store.LibNode n : Store.loadLib(this))
+                if (n.link.trim().equals(nodeLink.trim())) return n.name;
+            return "库外节点";
+        }
+        if (proxy != null && !proxy.trim().isEmpty()) return "手填代理";
+        return "直连";
+    }
+    /** 底栏「切IP」：从全局节点库选节点，选中即切换本环境节点并重连。 */
+    void switchNode() {
+        java.util.List<Store.LibNode> lib = Store.loadLib(this);
+        if (lib.isEmpty()) {
+            infoDialog("切换 IP / 节点",
+                "节点库还是空的。回管理台底部「节点库」批量粘贴导入节点链接，"
+                + "导入后这里就能选节点切 IP。");
+            return;
+        }
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        java.util.List<String> links = new java.util.ArrayList<>(); // null = 直连
+        boolean direct = (nodeLink == null || nodeLink.trim().isEmpty())
+            && (proxy == null || proxy.trim().isEmpty());
+        labels.add((direct ? "✓ " : "　") + "直连（不绑节点）");
+        links.add(null);
+        if (proxy != null && !proxy.trim().isEmpty()
+                && (nodeLink == null || nodeLink.trim().isEmpty())) {
+            labels.add("✓ 当前：手填代理 " + proxy.trim());
+            links.add(""); // 选它 = 不动
+        }
+        for (Store.LibNode n : lib) {
+            boolean cur = nodeLink != null && n.link.trim().equals(nodeLink.trim());
+            labels.add((cur ? "✓ " : "　") + n.name);
+            links.add(n.link);
+        }
+        String[] items = labels.toArray(new String[0]);
+        android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setCustomTitle(ui.dialogHeader(this, "切换 IP / 节点（当前：" + currentNodeLabel() + "）",
+                ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
+            .setItems(items, (d, w) -> {
+                String link = links.get(w);
+                if ("".equals(link)) return; // 手填代理现状，不动
+                applyNode(link);
+            }).create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
+    /** 长按底栏「切IP」：直接轮换到节点库里的下一个节点。 */
+    void rotateNode() {
+        java.util.List<Store.LibNode> lib = Store.loadLib(this);
+        if (lib.isEmpty()) { toast("节点库是空的，先回管理台导入节点"); return; }
+        int idx = -1;
+        for (int i = 0; i < lib.size(); i++)
+            if (nodeLink != null && lib.get(i).link.trim().equals(nodeLink.trim())) idx = i;
+        Store.LibNode next = lib.get((idx + 1) % lib.size());
+        toast("切到节点「" + next.name + "」");
+        applyNode(next.link);
+    }
+    /** 应用新节点：落盘到本环境、停旧 sing-box、重连、刷新当前页、自动验IP查共用。 */
+    void applyNode(String link) {
+        String cur = nodeLink == null ? "" : nodeLink.trim();
+        String nxt = link == null ? "" : link.trim();
+        if (cur.equals(nxt) && (proxy == null || proxy.trim().isEmpty())) {
+            toast("已经是这个节点了"); return;
+        }
+        nodeLink = nxt; proxy = "";
+        try {
+            java.util.List<Store.Env> envs = Store.load(this);
+            for (Store.Env e : envs) if (e.id.equals(envId)) { e.node = nxt; e.proxy = ""; }
+            Store.save(this, envs);
+        } catch (Exception ignored) {}
+        proxyGen++; // 作废可能在跑的旧启动线程
+        if (singbox != null) { singbox.destroy(); singbox = null; }
+        String curUrl = web.getUrl();
+        setupProxyAndLoad(curUrl == null || curUrl.isEmpty() ? startUrl : curUrl);
+    }
+
+    /** 按当前 nodeLink/proxy 建出口并打开 targetUrl；切节点后也走这里重连。 */
+    void setupProxyAndLoad(String targetUrl) {
+        final int gen = proxyGen;
+        if (nodeLink != null && !nodeLink.trim().isEmpty()) {
+            final String link = nodeLink.trim();
+            setStatus("节点「" + currentNodeLabel() + "」启动中…", ui.warn);
             new Thread(() -> {
                 try {
-                    startSingbox(nodeLink.trim());
+                    // 切节点时旧 sing-box 刚被 destroy，等端口释放再起新的
+                    for (int i = 0; i < 20; i++) {
+                        try (java.net.Socket sk = new java.net.Socket()) {
+                            sk.connect(new java.net.InetSocketAddress("127.0.0.1", localPort), 200);
+                            Thread.sleep(200);
+                        } catch (Exception e) { break; }
+                    }
+                    if (gen != proxyGen) return;
+                    startSingbox(link);
                     // 等本地端口起来
                     boolean up = false;
                     for (int i = 0; i < 40; i++) {
@@ -443,17 +537,23 @@ public class BrowserActivity extends Activity {
                     }
                     boolean ok = up;
                     runOnUiThread(() -> {
+                        if (gen != proxyGen || isFinishing()) return;
                         if (ok) {
                             setWebProxy("http://127.0.0.1:" + localPort);
-                            setStatus("节点已连接 · 本地转发 " + localPort, ui.accent);
-                        } else setStatus("节点启动失败 · 直连打开", ui.danger);
-                        web.loadUrl(startUrl);
+                            setStatus("节点「" + currentNodeLabel() + "」已连接", ui.accent);
+                        } else {
+                            clearWebProxy();
+                            setStatus("节点启动失败 · 直连打开", ui.danger);
+                        }
+                        web.loadUrl(targetUrl);
                         autoVerifyIp();
                     });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
+                        if (gen != proxyGen || isFinishing()) return;
+                        clearWebProxy();
                         setStatus("节点错误: " + e.getMessage(), ui.danger);
-                        web.loadUrl(startUrl);
+                        web.loadUrl(targetUrl);
                         autoVerifyIp();
                     });
                 }
@@ -461,13 +561,19 @@ public class BrowserActivity extends Activity {
         } else if (proxy != null && !proxy.trim().isEmpty()) {
             setWebProxy(proxy.trim());
             setStatus("代理 " + proxy.trim(), ui.accent);
-            web.loadUrl(startUrl);
+            web.loadUrl(targetUrl);
             autoVerifyIp();
         } else {
+            clearWebProxy();
             setStatus("直连（未绑节点）", ui.faint);
-            web.loadUrl(startUrl);
+            web.loadUrl(targetUrl);
             autoVerifyIp();
         }
+    }
+    void clearWebProxy() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return;
+        ProxyController.getInstance().clearProxyOverride(
+            command -> new Thread(command).start(), () -> {});
     }
     void setWebProxy(String rule) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {

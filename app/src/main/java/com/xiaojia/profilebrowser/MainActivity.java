@@ -218,7 +218,7 @@ public class MainActivity extends Activity {
         ui.pad(msg, this, 20, 14, 20, 18);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
-            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.2", msg,
+            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.3", msg,
                 ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
             .create();
         holder[0] = dlg;
