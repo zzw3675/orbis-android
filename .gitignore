@@ -1,0 +1,24 @@
+# 构建产物
+build/
+*.apk
+*.aab
+*.dex
+*.class
+
+# 签名与本地数据（切勿提交）
+debug.keystore
+*.keystore
+*.jks
+envs.json
+nodes.json
+iphistory.json
+*.local.*
+
+# sing-box 内核二进制（34MB，不进仓库；构建前自行放入，见 README 构建节）
+app/src/main/jniLibs/
+
+# 工具链与杂项
+android-toolchain/
+.DS_Store
+.idea/
+*.iml

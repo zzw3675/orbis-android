@@ -1,0 +1,590 @@
+package com.xiaojia.profilebrowser;
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.view.*;
+import android.webkit.*;
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.view.ViewGroup;
+import android.widget.*;
+import androidx.webkit.ProxyConfig;
+import androidx.webkit.ProxyController;
+import androidx.webkit.WebViewFeature;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.*;
+
+// 每环境一个独立进程（Manifest 里 :env0~:env7），进程启动后先
+// setDataDirectorySuffix 再创建 WebView，Cookie/登录态按环境隔离。
+public class BrowserActivity extends Activity {
+    WebView web; Process singbox; String envId, nodeLink, proxy, startUrl;
+    boolean fingerprint; long seed; int localPort;
+    TextView status; Ui ui; ProgressBar progress; View statusDot;
+    TextView verifyBtn; boolean verifying; String envName;
+    PermissionRequest pendingPerm;
+    ValueCallback<Uri[]> fileCallback;
+    View customView; WebChromeClient.CustomViewCallback customCb;
+    FrameLayout fullscreenBox;
+    View topBar, addrBar, footBar, footLineView; TextView fullBtn;
+    boolean immersive;
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        Intent it = getIntent();
+        envId = it.getStringExtra("id"); if (envId == null) envId = "default";
+        String name = it.getStringExtra("name");
+        nodeLink = it.getStringExtra("node"); proxy = it.getStringExtra("proxy");
+        startUrl = it.getStringExtra("url"); if (startUrl == null || startUrl.isEmpty()) startUrl = "https://hark.com";
+        fingerprint = it.getBooleanExtra("fingerprint", false);
+        seed = it.getLongExtra("seed", 1);
+        int slot = it.getIntExtra("slot", 0);
+        localPort = 18100 + slot;
+        // 必须在任何 WebView 创建前调用
+        WebView.setDataDirectorySuffix("env_" + envId);
+
+        ui = new Ui(this);
+        ui.statusBar(this);
+        envName = name == null ? "环境" : name;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(ui.bg);
+        // 顶栏：返回管理台 + 头像 + 环境名/状态 + 切换
+        LinearLayout bar = new LinearLayout(this); topBar = bar;
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(ui.navBg);
+        ui.pad(bar, this, 6, 8, 10, 8);
+        TextView back = ui.tv(this, "‹", 30, ui.text);
+        back.setGravity(Gravity.CENTER);
+        back.setBackground(ui.ripple(Color.TRANSPARENT, 20, this));
+        back.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(this,42), ui.dp(this,44)));
+        back.setContentDescription("返回管理台");
+        back.setOnClickListener(v -> finish());
+        bar.addView(back);
+        TextView av = ui.bold(this,
+            envName.substring(0, 1).toUpperCase(java.util.Locale.ROOT), 15, Color.WHITE);
+        av.setGravity(Gravity.CENTER);
+        av.setBackground(ui.round(Ui.avatarColor(envName), 11, this));
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(ui.dp(this,36), ui.dp(this,36));
+        avLp.rightMargin = ui.dp(this, 10); av.setLayoutParams(avLp);
+        bar.addView(av);
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView nameTv = ui.bold(this, envName, 15, ui.text);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titles.addView(nameTv);
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusDot = new View(this);
+        statusDot.setBackground(ui.oval(ui.warn));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(ui.dp(this,7), ui.dp(this,7));
+        dotLp.rightMargin = ui.dp(this, 5); statusDot.setLayoutParams(dotLp);
+        statusRow.addView(statusDot);
+        status = new TextView(this);
+        status.setTextColor(ui.sub); status.setTextSize(11.5f);
+        status.setSingleLine(true);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statusRow.addView(status);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srLp.topMargin = ui.dp(this, 2); statusRow.setLayoutParams(srLp);
+        titles.addView(statusRow);
+        bar.addView(titles);
+        TextView fullTop = ui.tv(this, "⛶", 19, ui.accent);
+        fullTop.setGravity(Gravity.CENTER);
+        fullTop.setBackground(ui.ripple(ui.accentSoft, 20, this));
+        LinearLayout.LayoutParams ftLp = new LinearLayout.LayoutParams(ui.dp(this,42), ui.dp(this,42));
+        ftLp.rightMargin = ui.dp(this, 8); fullTop.setLayoutParams(ftLp);
+        fullTop.setContentDescription("全屏显示（藏上下栏）");
+        fullTop.setOnClickListener(v -> toggleFullscreen(!immersive));
+        bar.addView(fullTop);
+        TextView swap = ui.tv(this, "⇄", 20, ui.accent);
+        swap.setGravity(Gravity.CENTER);
+        swap.setBackground(ui.ripple(ui.accentSoft, 20, this));
+        swap.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(this,42), ui.dp(this,42)));
+        swap.setContentDescription("切换环境（长按切下一个）");
+        swap.setOnClickListener(v -> switchEnv());
+        swap.setOnLongClickListener(v -> { switchNext(); return true; });
+        bar.addView(swap);
+        root.addView(bar);
+        // 地址栏：后退/前进 + 胶囊地址 + 刷新
+        LinearLayout addr = new LinearLayout(this); addrBar = addr;
+        addr.setOrientation(LinearLayout.HORIZONTAL);
+        addr.setGravity(Gravity.CENTER_VERTICAL);
+        addr.setBackgroundColor(ui.navBg);
+        ui.pad(addr, this, 8, 2, 10, 10);
+        EditText urlBox = new EditText(this);
+        urlBox.setText(startUrl); urlBox.setSingleLine(true); urlBox.setTextSize(13.5f);
+        urlBox.setTextColor(ui.text); urlBox.setHintTextColor(ui.faint);
+        urlBox.setHint("输入网址");
+        urlBox.setBackground(ui.round(ui.chip, 20, this));
+        ui.pad(urlBox, this, 15, 10, 15, 10);
+        urlBox.setSelectAllOnFocus(true);
+        urlBox.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        urlBox.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        addr.addView(toolBtn(ui, "‹", v -> { if (web.canGoBack()) web.goBack(); }));
+        addr.addView(toolBtn(ui, "›", v -> { if (web.canGoForward()) web.goForward(); }));
+        addr.addView(urlBox);
+        addr.addView(toolBtn(ui, "↻", v -> web.reload()));
+        root.addView(addr);
+        // 加载进度条
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setProgressTintList(android.content.res.ColorStateList.valueOf(ui.accent));
+        progress.setProgressBackgroundTintList(
+            android.content.res.ColorStateList.valueOf(Color.TRANSPARENT));
+        progress.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(this, 2.5f)));
+        progress.setVisibility(View.GONE);
+        root.addView(progress);
+        urlBox.setOnEditorActionListener((v, a, e2) -> {
+            String u = urlBox.getText().toString().trim();
+            if (!u.startsWith("http")) u = "https://" + u;
+            web.loadUrl(u);
+            urlBox.clearFocus();
+            android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager)
+                getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(urlBox.getWindowToken(), 0);
+            return true;
+        });
+
+        web = new WebView(this);
+        web.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true); s.setSupportZoom(true); s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false); s.setLoadWithOverviewMode(true); s.setUseWideViewPort(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setAllowFileAccess(true); s.setAllowContentAccess(true);
+        web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+        web.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView v, String url, android.graphics.Bitmap fav) {
+                progress.setVisibility(View.VISIBLE);
+                progress.setIndeterminate(true);
+                if (!urlBox.hasFocus()) urlBox.setText(url);
+            }
+            @Override public void onPageFinished(WebView v, String url) {
+                progress.setVisibility(View.GONE);
+                if (!urlBox.hasFocus()) urlBox.setText(url);
+                if (fingerprint) v.evaluateJavascript(Fingerprint.script(seed), null);
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public void onProgressChanged(WebView v, int p) {
+                if (p >= 100) { progress.setVisibility(View.GONE); return; }
+                progress.setVisibility(View.VISIBLE);
+                progress.setIndeterminate(false);
+                progress.setProgress(p);
+            }
+            @Override public void onPermissionRequest(PermissionRequest req) {
+                runOnUiThread(() -> handlePerm(req));
+            }
+            @Override public void onPermissionRequestCanceled(PermissionRequest req) {
+                if (pendingPerm == req) pendingPerm = null;
+            }
+            @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb,
+                    FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = cb;
+                try {
+                    Intent i = params.createIntent();
+                    startActivityForResult(i, 1001);
+                    return true;
+                } catch (Exception e) {
+                    fileCallback = null; toast("打不开文件选择"); return false;
+                }
+            }
+            @Override public void onShowCustomView(View view, CustomViewCallback cb) {
+                if (customView != null) { cb.onCustomViewHidden(); return; }
+                customView = view; customCb = cb;
+                fullscreenBox = new FrameLayout(BrowserActivity.this);
+                fullscreenBox.setBackgroundColor(Color.BLACK);
+                fullscreenBox.addView(view, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ((ViewGroup) getWindow().getDecorView()).addView(fullscreenBox,
+                    new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+            @Override public void onHideCustomView() { exitFullscreen(); }
+        });
+        root.addView(web);
+        // 底栏：验IP / 切换 / 刷新 / 更多（图标+文字）
+        View footLine = new View(this); footLineView = footLine;
+        footLine.setBackgroundColor(ui.line);
+        footLine.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, ui.dp(this, 0.7f))));
+        root.addView(footLine);
+        LinearLayout foot = new LinearLayout(this); footBar = foot;
+        foot.setOrientation(LinearLayout.HORIZONTAL);
+        foot.setBackgroundColor(ui.navBg);
+        ui.pad(foot, this, 8, 4, 8, 8);
+        verifyBtn = footBtn(ui, "◎", "验IP", v -> verifyIp());
+        foot.addView(verifyBtn);
+        View swapBtn = footBtn(ui, "⇄", "切换", v -> switchEnv());
+        swapBtn.setOnLongClickListener(v -> { switchNext(); return true; });
+        foot.addView(swapBtn);
+        foot.addView(footBtn(ui, "↻", "刷新", v -> web.reload()));
+        fullBtn = footBtn(ui, "⛶", "全屏", v -> toggleFullscreen(!immersive));
+        foot.addView(fullBtn);
+        foot.addView(footBtn(ui, "⋯", "更多", v -> moreMenu()));
+        root.addView(foot);
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(root, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(frame);
+        setTitle(name == null ? "环境" : name);
+
+        setupProxyAndLoad(name);
+    }
+    TextView toolBtn(Ui ui, String t, View.OnClickListener l) {
+        TextView b = ui.tv(this, t, 21, ui.sub);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(ui.ripple(Color.TRANSPARENT, 19, this));
+        b.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(this,38), ui.dp(this,40)));
+        b.setOnClickListener(l); return b;
+    }
+    TextView footBtn(Ui ui, String icon, String label, View.OnClickListener l) {
+        TextView b = ui.tv(this, icon + "\n" + label, 11, ui.sub);
+        b.setGravity(Gravity.CENTER);
+        b.setLineSpacing(0, 1.25f);
+        b.setBackground(ui.ripple(Color.TRANSPARENT, 14, this));
+        ui.pad(b, this, 0, 6, 0, 4);
+        b.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        b.setOnClickListener(l); return b;
+    }
+    /** 全屏切换：藏顶栏/地址栏/底栏+系统栏，网页占满；边缘划屏退出。 */
+    void toggleFullscreen(boolean on) {
+        immersive = on;
+        int vis = on ? View.GONE : View.VISIBLE;
+        if (topBar != null) topBar.setVisibility(vis);
+        if (addrBar != null) addrBar.setVisibility(vis);
+        if (footBar != null) footBar.setVisibility(vis);
+        if (footLineView != null) footLineView.setVisibility(vis);
+        ui.setImmersive(this, on);
+        if (on) toast("已全屏，从屏幕上/下边缘划一下退出");
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent ev) {
+        ui.handleSwipeExitTouch(this, ev, immersive,
+            () -> { if (immersive) toggleFullscreen(false); });
+        return super.dispatchTouchEvent(ev);
+    }
+    @Override public void onWindowFocusChanged(boolean has) {
+        super.onWindowFocusChanged(has);
+        if (has && immersive && customView == null) ui.setImmersive(this, true);
+    }
+    void moreMenu() {
+        String[] items = {"全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"};
+        android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setCustomTitle(ui.dialogHeader(this, envName,
+                ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
+            .setItems(items, (d, w) -> {
+                if (w == 0) toggleFullscreen(!immersive);
+                else if (w == 1) { web.clearCache(true); toast("缓存已清（登录态保留）"); }
+                else if (w == 2) {
+                    android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(
+                        android.content.ClipData.newPlainText("url", web.getUrl()));
+                    toast("网址已复制");
+                } else finish();
+            }).create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
+    /** 长按切换：直接切到列表里的下一个环境，一步到位。 */
+    void switchNext() {
+        java.util.List<Store.Env> envs = Store.load(this);
+        if (envs.size() < 2) { toast("没有其他环境"); return; }
+        int idx = 0;
+        for (int i = 0; i < envs.size(); i++) if (envs.get(i).id.equals(envId)) idx = i;
+        Store.Env e = envs.get((idx + 1) % envs.size());
+        toast("切换到「" + e.name + "」");
+        openOther(e);
+    }
+    void openOther(Store.Env e) {
+        int slot = Math.abs(e.slot) % 8;
+        Class<?> cls;
+        try { cls = Class.forName("com.xiaojia.profilebrowser.Env" + slot + "Activity"); }
+        catch (Exception ex) { cls = BrowserActivity.class; }
+        Intent it = new Intent(this, cls);
+        it.putExtra("id", e.id); it.putExtra("name", e.name);
+        it.putExtra("node", e.node); it.putExtra("proxy", e.proxy);
+        it.putExtra("url", e.url); it.putExtra("fingerprint", e.fingerprint);
+        it.putExtra("seed", e.seed); it.putExtra("slot", slot);
+        startActivity(it); finish();
+    }
+    void setStatus(String text, int dotColor) {
+        status.setText(text);
+        if (statusDot != null) statusDot.setBackground(ui.oval(dotColor));
+    }
+    void exitFullscreen() {
+        if (customView == null) return;
+        if (fullscreenBox != null)
+            ((ViewGroup) getWindow().getDecorView()).removeView(fullscreenBox);
+        fullscreenBox = null; customView = null;
+        if (customCb != null) { customCb.onCustomViewHidden(); customCb = null; }
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+    void handlePerm(PermissionRequest req) {
+        java.util.List<String> need = new java.util.ArrayList<>();
+        for (String r : req.getResources()) {
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)
+                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+                need.add(Manifest.permission.CAMERA);
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                need.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (need.isEmpty()) { req.grant(req.getResources()); return; }
+        pendingPerm = req;
+        requestPermissions(need.toArray(new String[0]), 1002);
+    }
+    @Override public void onRequestPermissionsResult(int code, String[] perms, int[] grants) {
+        super.onRequestPermissionsResult(code, perms, grants);
+        if (code != 1002 || pendingPerm == null) return;
+        boolean ok = grants.length > 0;
+        for (int g : grants) if (g != PackageManager.PERMISSION_GRANTED) ok = false;
+        if (ok) pendingPerm.grant(pendingPerm.getResources());
+        else {
+            pendingPerm.deny();
+            toast("摄像头/麦克风权限被拒，通话用不了；可在系统设置里给本应用开权限");
+        }
+        pendingPerm = null;
+    }
+    @Override protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code == 1001 && fileCallback != null) {
+            Uri[] uris = null;
+            if (result == RESULT_OK && data != null && data.getData() != null)
+                uris = new Uri[]{data.getData()};
+            fileCallback.onReceiveValue(uris);
+            fileCallback = null;
+        }
+    }
+    void switchEnv() {
+        java.util.List<Store.Env> envs = Store.load(this);
+        java.util.List<Store.Env> others = new java.util.ArrayList<>();
+        for (Store.Env e : envs) if (!e.id.equals(envId)) others.add(e);
+        if (others.isEmpty()) { toast("没有其他环境"); return; }
+        String[] names = new String[others.size()];
+        for (int i = 0; i < others.size(); i++) {
+            Store.Env e = others.get(i);
+            names[i] = e.name + (e.account.isEmpty() ? "" : " · " + e.account);
+        }
+        android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setCustomTitle(ui.dialogHeader(this, "切换到哪个环境？",
+                ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
+            .setItems(names, (d, w) -> openOther(others.get(w))).create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
+    void toast(String m) { Toast.makeText(this, m, Toast.LENGTH_SHORT).show(); }
+
+    void setupProxyAndLoad(String name) {
+        String label = (name == null ? "环境" : name);
+        if (nodeLink != null && !nodeLink.trim().isEmpty()) {
+            setStatus("节点启动中…", ui.warn);
+            new Thread(() -> {
+                try {
+                    startSingbox(nodeLink.trim());
+                    // 等本地端口起来
+                    boolean up = false;
+                    for (int i = 0; i < 40; i++) {
+                        Thread.sleep(250);
+                        try (java.net.Socket sk = new java.net.Socket()) {
+                            sk.connect(new java.net.InetSocketAddress("127.0.0.1", localPort), 300);
+                            up = true; break;
+                        } catch (Exception ignored) {}
+                    }
+                    boolean ok = up;
+                    runOnUiThread(() -> {
+                        if (ok) {
+                            setWebProxy("http://127.0.0.1:" + localPort);
+                            setStatus("节点已连接 · 本地转发 " + localPort, ui.accent);
+                        } else setStatus("节点启动失败 · 直连打开", ui.danger);
+                        web.loadUrl(startUrl);
+                        autoVerifyIp();
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        setStatus("节点错误: " + e.getMessage(), ui.danger);
+                        web.loadUrl(startUrl);
+                        autoVerifyIp();
+                    });
+                }
+            }).start();
+        } else if (proxy != null && !proxy.trim().isEmpty()) {
+            setWebProxy(proxy.trim());
+            setStatus("代理 " + proxy.trim(), ui.accent);
+            web.loadUrl(startUrl);
+            autoVerifyIp();
+        } else {
+            setStatus("直连（未绑节点）", ui.faint);
+            web.loadUrl(startUrl);
+            autoVerifyIp();
+        }
+    }
+    void setWebProxy(String rule) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            toast("此 WebView 版本不支持代理设置"); return;
+        }
+        ProxyConfig cfg = new ProxyConfig.Builder().addProxyRule(rule).build();
+        ProxyController.getInstance().setProxyOverride(cfg,
+            command -> new Thread(command).start(), () -> {});
+    }
+    void startSingbox(String link) throws Exception {
+        String cfg = NodeParser.config(link, localPort);
+        File dir = new File(getFilesDir(), "singbox_" + envId);
+        dir.mkdirs();
+        File cfgFile = new File(dir, "config.json");
+        java.nio.file.Files.write(cfgFile.toPath(), cfg.getBytes(StandardCharsets.UTF_8));
+        String bin = getApplicationInfo().nativeLibraryDir + "/libsingbox.so";
+        ProcessBuilder pb = new ProcessBuilder(bin, "run", "-c", cfgFile.getAbsolutePath(), "-D", dir.getAbsolutePath());
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(new File(dir, "singbox.log"));
+        singbox = pb.start();
+    }
+    // 打开环境时自动验一次出口 IP（静默记录，不弹窗；共用 IP 才 toast 警示）
+    void autoVerifyIp() {
+        new Thread(() -> {
+            try {
+                IpRisk.Result r = IpRisk.query(envProxy());
+                IpRisk.record(this, envId, r.ip, r.region);
+                saveLastIp(r.ip);
+                String warn = sharedWarning(r.ip);
+                runOnUiThread(() -> {
+                    status.setText(status.getText() + " · 出口 " + r.ip);
+                    if (warn != null) toast(warn);
+                });
+            } catch (Exception ignored) { /* 自动检测失败静默，手动验IP可看原因 */ }
+        }).start();
+    }
+    /** 与同平台其他环境共用同一出口 IP 时的警示文案；没有返回 null。 */
+    String sharedWarning(String ip) {
+        java.util.List<Store.Env> envs = Store.load(this);
+        Store.Env me = null;
+        for (Store.Env e : envs) if (e.id.equals(envId)) me = e;
+        String myPlatform = me == null ? "" : platformOf(me);
+        java.util.List<String> samePlatform = new java.util.ArrayList<>();
+        java.util.List<String> others = new java.util.ArrayList<>();
+        for (Store.Env e : envs) {
+            if (e.id.equals(envId) || e.lastIp == null || !ip.equals(e.lastIp.trim())) continue;
+            if (platformOf(e).equals(myPlatform)) samePlatform.add(e.name);
+            else others.add(e.name);
+        }
+        if (!samePlatform.isEmpty())
+            return "⚠ 与同平台环境共用出口 IP：" + String.join("、", samePlatform);
+        if (!others.isEmpty())
+            return "提示：与 " + String.join("、", others) + " 共用出口 IP（不同平台）";
+        return null;
+    }
+    static String platformOf(Store.Env e) {
+        String host = "";
+        try { host = new java.net.URI(e.url).getHost(); } catch (Exception ignored) {}
+        if (host == null) return "自定义";
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        if (host.contains("hark.com")) return "Hark";
+        if (host.contains("muse.ai")) return "Muse";
+        if (host.contains("chatgpt.com") || host.contains("openai.com")) return "ChatGPT";
+        if (host.contains("claude.ai")) return "Claude";
+        if (host.contains("gemini.google.com")) return "Gemini";
+        if (host.contains("grok.com")) return "Grok";
+        if (host.contains("doubao.com")) return "豆包";
+        if (host.contains("cue.im")) return "Cue";
+        return "自定义";
+    }
+    // 验IP：多服务轮换兜底，请求走本环境代理出口；结果记入 IP 历史并查共用。
+    void verifyIp() {
+        if (verifying) return;
+        verifying = true;
+        verifyBtn.setText("◌\n验IP中");
+        verifyBtn.setTextColor(ui.faint);
+        new Thread(() -> {
+            java.net.Proxy px = envProxy();
+            try {
+                IpRisk.Result r = IpRisk.query(px);
+                IpRisk.Seg seg = IpRisk.record(this, envId, r.ip, r.region);
+                saveLastIp(r.ip);
+                String warn = sharedWarning(r.ip);
+                long now = System.currentTimeMillis();
+                String msg = "出口 IP：" + r.ip
+                    + (r.region.isEmpty() ? "" : "\n地区：" + r.region)
+                    + "\n来源：" + r.service
+                    + (px == null ? "\n（直连，未绑节点）" : "\n（经本环境节点/代理）")
+                    + (seg != null ? "\n当前 IP 已持续：" + IpRisk.fmtDuration(now - seg.start)
+                        + "（自 " + IpRisk.fmtTime(seg.start) + "）" : "")
+                    + (warn != null ? "\n\n" + warn : "\n\n未发现同平台环境共用此 IP");
+                runOnUiThread(() -> { resetVerifyBtn(); infoDialog("验IP", msg); });
+            } catch (Exception e) {
+                String msg = "全部查询服务都失败了，可能是节点没连通或被限流。\n" + e.getMessage();
+                runOnUiThread(() -> { resetVerifyBtn(); infoDialog("验IP失败", msg); });
+            }
+        }).start();
+    }
+    void infoDialog(String title, String msg) {
+        TextView tv = ui.tv(this, msg, 14, ui.text);
+        tv.setLineSpacing(0, 1.45f);
+        ui.pad(tv, this, 20, 14, 20, 18);
+        android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setView(ui.dialogShell(this, title, tv,
+                ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
+            .create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
+    void resetVerifyBtn() {
+        verifying = false;
+        if (verifyBtn != null) { verifyBtn.setText("◎\n验IP"); verifyBtn.setTextColor(ui.sub); }
+    }
+    void saveLastIp(String ip) {
+        try {
+            java.util.List<Store.Env> envs = Store.load(this);
+            for (Store.Env e : envs) if (e.id.equals(envId)) e.lastIp = ip;
+            Store.save(this, envs);
+        } catch (Exception ignored) {}
+    }
+    // 本环境出口代理：绑节点走 sing-box 本地转发；手填代理按 scheme 解析；直连返回 null
+    java.net.Proxy envProxy() {
+        if (nodeLink != null && !nodeLink.trim().isEmpty())
+            return new java.net.Proxy(java.net.Proxy.Type.HTTP,
+                new java.net.InetSocketAddress("127.0.0.1", localPort));
+        if (proxy != null && !proxy.trim().isEmpty()) {
+            try {
+                java.net.URI u = new java.net.URI(proxy.trim());
+                java.net.Proxy.Type t = "socks5".equalsIgnoreCase(u.getScheme())
+                    || "socks".equalsIgnoreCase(u.getScheme())
+                    ? java.net.Proxy.Type.SOCKS : java.net.Proxy.Type.HTTP;
+                int port = u.getPort() > 0 ? u.getPort() : 8080;
+                return new java.net.Proxy(t,
+                    new java.net.InetSocketAddress(u.getHost(), port));
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+    @Override public boolean onKeyDown(int code, KeyEvent e) {
+        if (code == KeyEvent.KEYCODE_BACK && customView != null) { exitFullscreen(); return true; }
+        if (code == KeyEvent.KEYCODE_BACK && web != null && web.canGoBack()) { web.goBack(); return true; }
+        if (code == KeyEvent.KEYCODE_BACK && immersive) { toggleFullscreen(false); return true; }
+        return super.onKeyDown(code, e);
+    }
+    @Override protected void onDestroy() {
+        if (singbox != null) singbox.destroy();
+        if (web != null) { web.destroy(); }
+        super.onDestroy();
+    }
+}
