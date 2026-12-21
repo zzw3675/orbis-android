@@ -23,7 +23,7 @@ public class BrowserActivity extends Activity {
     WebView web; Process singbox; String envId, nodeLink, proxy, startUrl;
     boolean fingerprint; long seed; int localPort;
     TextView status; Ui ui; ProgressBar progress; View statusDot;
-    TextView verifyBtn; boolean verifying; String envName;
+    TextView verifyBtn; boolean verifying; String envName, envAccount;
     PermissionRequest pendingPerm;
     ValueCallback<Uri[]> fileCallback;
     View customView; WebChromeClient.CustomViewCallback customCb;
@@ -48,6 +48,9 @@ public class BrowserActivity extends Activity {
         ui = new Ui(this);
         ui.statusBar(this);
         envName = name == null ? "环境" : name;
+        envAccount = it.getStringExtra("account");
+        if (envAccount == null) envAccount = "";
+        envAccount = envAccount.trim();
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(ui.bg);
@@ -97,6 +100,22 @@ public class BrowserActivity extends Activity {
         srLp.topMargin = ui.dp(this, 2); statusRow.setLayoutParams(srLp);
         titles.addView(statusRow);
         bar.addView(titles);
+        if (!envAccount.isEmpty()) {
+            TextView accBtn = ui.tv(this, "⧉ " + envAccount, 12, ui.accent);
+            accBtn.setSingleLine(true);
+            accBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            accBtn.setGravity(Gravity.CENTER);
+            accBtn.setBackground(ui.ripple(ui.accentSoft, 16, this));
+            ui.pad(accBtn, this, 10, 8, 10, 8);
+            LinearLayout.LayoutParams accLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            accLp.rightMargin = ui.dp(this, 8);
+            accBtn.setMaxWidth(ui.dp(this, 128));
+            accBtn.setLayoutParams(accLp);
+            accBtn.setContentDescription("复制账号");
+            accBtn.setOnClickListener(v -> copyAccount());
+            bar.addView(accBtn);
+        }
         TextView fullTop = ui.tv(this, "⛶", 19, ui.accent);
         fullTop.setGravity(Gravity.CENTER);
         fullTop.setBackground(ui.ripple(ui.accentSoft, 20, this));
@@ -284,16 +303,28 @@ public class BrowserActivity extends Activity {
         super.onWindowFocusChanged(has);
         if (has && immersive && customView == null) ui.setImmersive(this, true);
     }
+    void copyAccount() {
+        if (envAccount == null || envAccount.isEmpty()) { toast("这个环境没填账号备注"); return; }
+        android.content.ClipboardManager cm =
+            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(
+            android.content.ClipData.newPlainText("account", envAccount));
+        toast("账号已复制，登录时粘贴即可");
+    }
     void moreMenu() {
-        String[] items = {"全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"};
+        String[] items = envAccount.isEmpty()
+            ? new String[]{"全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"}
+            : new String[]{"复制账号", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"};
         android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
         android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
             .setCustomTitle(ui.dialogHeader(this, envName,
                 ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
             .setItems(items, (d, w) -> {
-                if (w == 0) toggleFullscreen(!immersive);
-                else if (w == 1) { web.clearCache(true); toast("缓存已清（登录态保留）"); }
-                else if (w == 2) {
+                String item = items[w];
+                if ("复制账号".equals(item)) copyAccount();
+                else if ("全屏 / 退出全屏".equals(item)) toggleFullscreen(!immersive);
+                else if ("清缓存（保留登录态）".equals(item)) { web.clearCache(true); toast("缓存已清（登录态保留）"); }
+                else if ("复制当前网址".equals(item)) {
                     android.content.ClipboardManager cm =
                         (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                     if (cm != null) cm.setPrimaryClip(
@@ -320,7 +351,7 @@ public class BrowserActivity extends Activity {
         try { cls = Class.forName("com.xiaojia.profilebrowser.Env" + slot + "Activity"); }
         catch (Exception ex) { cls = BrowserActivity.class; }
         Intent it = new Intent(this, cls);
-        it.putExtra("id", e.id); it.putExtra("name", e.name);
+        it.putExtra("id", e.id); it.putExtra("name", e.name); it.putExtra("account", e.account);
         it.putExtra("node", e.node); it.putExtra("proxy", e.proxy);
         it.putExtra("url", e.url); it.putExtra("fingerprint", e.fingerprint);
         it.putExtra("seed", e.seed); it.putExtra("slot", slot);

@@ -12,11 +12,11 @@ import java.io.*;
 import java.util.regex.*;
 
 public class MainActivity extends Activity {
-    List<Store.Env> envs; LinearLayout list, chips, platChips; Ui ui;
-    String query = "", groupFilter = "全部", platformFilter = "全部";
+    List<Store.Env> envs; LinearLayout list, platChips; Ui ui;
+    String query = "", platformFilter = "全部";
     List<IpRisk.Seg> ipSegs = new ArrayList<>();
     EditText search; TextView clearSearch, countPill;
-    View topBar, searchBar, chipsBar, platChipsBar, navBar, navDivider; boolean immersive;
+    View topBar, searchBar, platChipsBar, navBar, navDivider; boolean immersive;
 
     // 平台预设（参照电脑版）：名称 -> 起始网址；自定义手动填
     static final String[][] PLATFORMS = {
@@ -122,21 +122,12 @@ public class MainActivity extends Activity {
         });
         root.addView(searchBox);
 
-        // 分组标签
-        HorizontalScrollView hsv = new HorizontalScrollView(this); chipsBar = hsv;
-        hsv.setHorizontalScrollBarEnabled(false);
-        chips = new LinearLayout(this);
-        chips.setOrientation(LinearLayout.HORIZONTAL);
-        ui.pad(chips, this, 16, 8, 16, 10);
-        hsv.addView(chips);
-        root.addView(hsv);
-
         // 平台筛选：点 Muse 只出 Muse，点 Hark 只出 Hark（按已有环境动态生成，带数量）
         HorizontalScrollView phsv = new HorizontalScrollView(this); platChipsBar = phsv;
         phsv.setHorizontalScrollBarEnabled(false);
         platChips = new LinearLayout(this);
         platChips.setOrientation(LinearLayout.HORIZONTAL);
-        ui.pad(platChips, this, 16, 0, 16, 10);
+        ui.pad(platChips, this, 16, 8, 16, 10);
         phsv.addView(platChips);
         root.addView(phsv);
 
@@ -197,13 +188,12 @@ public class MainActivity extends Activity {
         item.setOnClickListener(l);
         return item;
     }
-    /** 全屏切换：藏标题/搜索/分组/底栏+系统栏，列表占满；边缘划屏退出。 */
+    /** 全屏切换：藏标题/搜索/平台筛选/底栏+系统栏，列表占满；边缘划屏退出。 */
     void toggleFullscreen(boolean on) {
         immersive = on;
         int vis = on ? View.GONE : View.VISIBLE;
         if (topBar != null) topBar.setVisibility(vis);
         if (searchBar != null) searchBar.setVisibility(vis);
-        if (chipsBar != null) chipsBar.setVisibility(vis);
         if (platChipsBar != null) platChipsBar.setVisibility(vis);
         if (navBar != null) navBar.setVisibility(vis);
         if (navDivider != null) navDivider.setVisibility(vis);
@@ -222,45 +212,20 @@ public class MainActivity extends Activity {
     void about() {
         TextView msg = ui.tv(this, "每环境独立进程隔离登录态，内置 sing-box 内核绑节点换 IP，"
                 + "不用开系统代理。\n\n点环境行进入；左滑编辑、右滑打开；长按或点 ⋯ "
-                + "编辑/复制节点/删除。新建时选平台自动填网址，节点链接粘贴自动识别。\n\n"
+                + "编辑/复制账号/复制节点/删除。新建时选平台自动填网址，节点链接粘贴自动识别。\n\n"
                 + "同时最多开 8 个环境。指纹微扰默认关。常规 WebView 隔离，不碰底层。", 14, ui.text);
         msg.setLineSpacing(0, 1.45f);
         ui.pad(msg, this, 20, 14, 20, 18);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
-            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.1", msg,
+            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.2", msg,
                 ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
             .create();
         holder[0] = dlg;
         ui.showTop(this, dlg);
     }
-    List<String> groups() {
-        LinkedHashSet<String> g = new LinkedHashSet<>();
-        g.add("全部");
-        for (Store.Env e : envs) if (e.group != null && !e.group.trim().isEmpty()) g.add(e.group.trim());
-        return new ArrayList<>(g);
-    }
-    void renderChips() {
-        chips.removeAllViews();
-        for (String g : groups()) {
-            boolean on = g.equals(groupFilter);
-            TextView c = ui.tv(this, g, 13, on ? Color.WHITE : ui.sub);
-            if (on) c.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            c.setGravity(Gravity.CENTER);
-            c.setBackground(on ? ui.ripple(ui.chipOn, 17, this)
-                               : ui.roundStroke(ui.card, ui.line, 17, this));
-            if (!on) ui.pressable(c, 17, this);
-            ui.pad(c, this, 16, 8, 16, 8);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = ui.dp(this, 8); c.setLayoutParams(lp);
-            c.setOnClickListener(v -> { groupFilter = g; render(); });
-            chips.addView(c);
-        }
-    }
     boolean match(Store.Env e) {
         if (!"全部".equals(platformFilter) && !platformFilter.equals(BrowserActivity.platformOf(e))) return false;
-        if (!"全部".equals(groupFilter) && !groupFilter.equals(e.group == null ? "" : e.group.trim())) return false;
         if (query.isEmpty()) return true;
         String hay = (e.name + " " + e.account + " " + e.group + " " + nodeLabel(e)).toLowerCase(Locale.ROOT);
         return hay.contains(query);
@@ -304,7 +269,6 @@ public class MainActivity extends Activity {
     }
     void render() {
         ipSegs = IpRisk.load(this);
-        renderChips();
         renderPlatChips();
         countPill.setText(envs.size() + " 个环境");
         list.removeAllViews();
@@ -335,7 +299,7 @@ public class MainActivity extends Activity {
         box.addView(t);
         TextView s = ui.tv(this, none
             ? "新建一个环境，选平台、粘节点链接，\n就能独立登录、独立 IP 打开。"
-            : "换个关键词，或切回「全部」分组看看。", 13, ui.sub);
+            : "换个关键词，或切回「全部」平台看看。", 13, ui.sub);
         s.setGravity(Gravity.CENTER);
         s.setLineSpacing(0, 1.35f);
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
@@ -352,7 +316,7 @@ public class MainActivity extends Activity {
         ui.elevate(cta, this, 2);
         cta.setOnClickListener(v -> {
             if (none) edit(null);
-            else { search.setText(""); groupFilter = "全部"; platformFilter = "全部"; render(); }
+            else { search.setText(""); platformFilter = "全部"; render(); }
         });
         box.addView(cta);
         return box;
@@ -510,16 +474,29 @@ public class MainActivity extends Activity {
             return false;
         });
     }
+    void copyAccount(Store.Env e) {
+        if (e.account == null || e.account.trim().isEmpty()) { toast("这个环境没填账号备注"); return; }
+        android.content.ClipboardManager cm =
+            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(
+            android.content.ClipData.newPlainText("account", e.account.trim()));
+        toast("账号已复制");
+    }
     void menu(Store.Env e) {
-        String[] items = {"打开", "编辑", "复制其他环境的节点到这里", "删除"};
+        boolean hasAccount = e.account != null && !e.account.trim().isEmpty();
+        String[] items = hasAccount
+            ? new String[]{"打开", "编辑", "复制账号", "复制其他环境的节点到这里", "删除"}
+            : new String[]{"打开", "编辑", "复制其他环境的节点到这里", "删除"};
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
             .setCustomTitle(ui.dialogHeader(this, e.name.isEmpty() ? "环境" : e.name,
                 ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
             .setItems(items, (d, w) -> {
-                if (w == 0) openEnv(e);
-                else if (w == 1) edit(e);
-                else if (w == 2) copyNodeFrom(e);
+                String item = items[w];
+                if ("打开".equals(item)) openEnv(e);
+                else if ("编辑".equals(item)) edit(e);
+                else if ("复制账号".equals(item)) copyAccount(e);
+                else if ("复制其他环境的节点到这里".equals(item)) copyNodeFrom(e);
                 else confirmDelete(e);
             }).create();
         holder[0] = dlg;
@@ -583,7 +560,7 @@ public class MainActivity extends Activity {
         try { cls = Class.forName("com.xiaojia.profilebrowser.Env" + slot + "Activity"); }
         catch (Exception ex) { cls = BrowserActivity.class; }
         Intent it = new Intent(this, cls);
-        it.putExtra("id", e.id); it.putExtra("name", e.name);
+        it.putExtra("id", e.id); it.putExtra("name", e.name); it.putExtra("account", e.account);
         it.putExtra("node", e.node); it.putExtra("proxy", e.proxy);
         it.putExtra("url", e.url); it.putExtra("fingerprint", e.fingerprint);
         it.putExtra("seed", e.seed); it.putExtra("slot", slot);
@@ -628,9 +605,8 @@ public class MainActivity extends Activity {
         boolean isNew = existing == null;
         Store.Env e = isNew ? new Store.Env() : existing;
         if (isNew) {
-            // 默认值：名字自动编号、分组跟随当前筛选、起始页 Hark
+            // 默认值：名字自动编号、起始页 Hark（分组选平台时自动带出）
             e.name = "环境 " + (envs.size() + 1);
-            if (!"全部".equals(groupFilter)) e.group = groupFilter;
             e.url = PLATFORMS[0][1];
         }
         LinearLayout form = new LinearLayout(this);
@@ -1050,8 +1026,8 @@ public class MainActivity extends Activity {
     }
     @Override public void onBackPressed() {
         // 先清搜索/筛选，再退出，符合直觉
-        if (!query.isEmpty() || !"全部".equals(groupFilter) || !"全部".equals(platformFilter)) {
-            search.setText(""); groupFilter = "全部"; platformFilter = "全部"; render();
+        if (!query.isEmpty() || !"全部".equals(platformFilter)) {
+            search.setText(""); platformFilter = "全部"; render();
             return;
         }
         if (immersive) { toggleFullscreen(false); return; }
