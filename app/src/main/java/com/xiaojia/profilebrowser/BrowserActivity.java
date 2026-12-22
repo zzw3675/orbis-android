@@ -25,6 +25,8 @@ public class BrowserActivity extends Activity {
     TextView status; Ui ui; ProgressBar progress; View statusDot;
     TextView verifyBtn; boolean verifying; String envName, envAccount;
     PermissionRequest pendingPerm;
+    Runnable pendingDownload; // API26-28 等存储权限的下载
+    String blobToken; long blobTokenAt; DownloadHelper.BlobSaver blobSaver; boolean blobToGallery;
     ValueCallback<Uri[]> fileCallback;
     Uri captureUri;
     View customView; WebChromeClient.CustomViewCallback customCb;
@@ -324,6 +326,39 @@ public class BrowserActivity extends Activity {
             }
             @Override public void onHideCustomView() { exitFullscreen(); }
         });
+        // 下载：旧版没设 DownloadListener，点下载链接毫无反应（下载不了）。
+        // 自实现下载走本环境代理 + 带本环境 Cookie，出口 IP 与网页一致。
+        web.setDownloadListener((url, ua, disposition, mime, len) ->
+            startDownload(url, disposition, mime, false));
+        web.addJavascriptInterface(new BlobBridge(), "OvaBlob");
+        // 长按图片/链接菜单：保存图片到相册、复制链接、下载链接文件。
+        // 只接管图片和链接，其余（选文字等）放行系统默认。
+        web.setOnLongClickListener(v -> {
+            WebView.HitTestResult hit = web.getHitTestResult();
+            if (hit == null) return false;
+            int type = hit.getType();
+            String extra = hit.getExtra();
+            if (type == WebView.HitTestResult.IMAGE_TYPE
+                    || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                if (extra == null || extra.isEmpty()) return false;
+                // 图片带链接时 extra 是图片地址；链接地址另行取
+                final String img = extra;
+                if (type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                    android.os.Message msg = web.getHandler().obtainMessage();
+                    web.requestFocusNodeHref(msg);
+                    String href = msg.getData() != null
+                        ? msg.getData().getString("url") : null;
+                    imageMenu(img, href);
+                } else imageMenu(img, null);
+                return true;
+            }
+            if (type == WebView.HitTestResult.SRC_ANCHOR_TYPE
+                    && extra != null && !extra.isEmpty()) {
+                linkMenu(extra);
+                return true;
+            }
+            return false;
+        });
         root.addView(web);
         // 底栏：验IP / 切IP（切换节点）/ 刷新 / 全屏 / 更多（图标+文字）
         View footLine = new View(this); footLineView = footLine;
@@ -401,8 +436,8 @@ public class BrowserActivity extends Activity {
     }
     void moreMenu() {
         String[] items = envAccount.isEmpty()
-            ? new String[]{"切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"}
-            : new String[]{"复制账号", "切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "回管理台"};
+            ? new String[]{"切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台"}
+            : new String[]{"复制账号", "切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台"};
         android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
         android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
             .setCustomTitle(ui.dialogHeader(this, envName,
@@ -420,6 +455,10 @@ public class BrowserActivity extends Activity {
                     if (cm != null) cm.setPrimaryClip(
                         android.content.ClipData.newPlainText("url", web.getUrl()));
                     toast("网址已复制");
+                } else if ("系统下载记录".equals(item)) {
+                    try { startActivity(new Intent(
+                        android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)); }
+                    catch (Exception e) { toast("打不开系统下载记录，文件在相册或 Download/Ova 里"); }
                 } else finish();
             }).create();
         holder[0] = dlg;
@@ -480,6 +519,15 @@ public class BrowserActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code, String[] perms, int[] grants) {
         super.onRequestPermissionsResult(code, perms, grants);
+        if (code == 1003) { // API26-28 存储权限：给了才继续刚才的下载
+            boolean ok = grants.length > 0
+                && grants[0] == PackageManager.PERMISSION_GRANTED;
+            Runnable r = pendingDownload; pendingDownload = null;
+            if (ok && r != null) r.run();
+            else if (!ok) toast("没给存储权限，图片/文件存不进去；可在系统设置里给本应用开存储权限");
+            return;
+        }
+        if (code == 1004) return; // 通知权限：给了有进度通知，不给靠 toast，不挡下载
         if (code != 1002 || pendingPerm == null) return;
         boolean ok = grants.length > 0;
         for (int g : grants) if (g != PackageManager.PERMISSION_GRANTED) ok = false;
@@ -585,6 +633,155 @@ public class BrowserActivity extends Activity {
             try { cb.onReceiveValue(uris); }
             catch (Exception e) { CrashLog.record(this, "文件选择回调失败", e); }
         }
+    }
+
+    /** 统一下载入口：http(s) 走环境代理带 Cookie；blob:/data: 网页内生成
+        的图片文件走 JS 分块/解码保存。toGallery=长按保存图片进相册。 */
+    void startDownload(String url, String disposition, String mime, boolean toGallery) {
+        if (url == null || url.isEmpty()) { toast("这个链接下载不了"); return; }
+        askNotifPerm();
+        Runnable go = () -> {
+            if (url.startsWith("blob:")) { saveBlob(url, disposition, mime, toGallery); return; }
+            if (url.startsWith("data:")) {
+                DownloadHelper.saveDataUrl(this, url, disposition, mime, toGallery,
+                    (ok, name, uri, m, err) -> {});
+                return;
+            }
+            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                toast("这种链接下载不了：" + url.substring(0, Math.min(40, url.length())));
+                return;
+            }
+            String cookie = null;
+            try { cookie = CookieManager.getInstance().getCookie(url); }
+            catch (Exception ignored) {}
+            DownloadHelper.downloadHttp(this, url,
+                web == null ? null : web.getSettings().getUserAgentString(),
+                disposition, mime, web == null ? null : web.getUrl(), cookie,
+                envProxy(), toGallery, (ok, name, uri, m, err) -> {});
+        };
+        // API29+ MediaStore 免权限；API26-28 写公共目录要存储权限
+        if (android.os.Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+            pendingDownload = go;
+            requestPermissions(
+                new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1003);
+            return;
+        }
+        go.run();
+    }
+    void askNotifPerm() {
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+            try { requestPermissions(
+                new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1004); }
+            catch (Exception ignored) {}
+        }
+    }
+    /** blob: 图片/文件：页面里 fetch 成 blob，分块 base64 经 JS 桥送回落盘。
+        桥用一次性 token 守门，网页自己调不动（token 只在这次注入的脚本里）。 */
+    void saveBlob(String url, String disposition, String mime, boolean toGallery) {
+        blobToken = java.util.UUID.randomUUID().toString();
+        blobTokenAt = System.currentTimeMillis();
+        blobToGallery = toGallery;
+        String name = "";
+        try {
+            String n = URLUtil.guessFileName(url, disposition, mime);
+            if (n != null && !"downloadfile.bin".equals(n)) name = n;
+        } catch (Exception ignored) {}
+        String js = "(async()=>{try{"
+            + "const r=await fetch(" + org.json.JSONObject.quote(url) + ");"
+            + "const b=await r.blob();"
+            + "OvaBlob.begin(" + org.json.JSONObject.quote(blobToken) + ","
+            + org.json.JSONObject.quote(name) + ",b.type||"
+            + org.json.JSONObject.quote(mime == null ? "" : mime) + ");"
+            + "const buf=new Uint8Array(await b.arrayBuffer());"
+            + "const CH=393216;"
+            + "for(let i=0;i<buf.length;i+=CH){let s='';const sub=buf.subarray(i,i+CH);"
+            + "for(let j=0;j<sub.length;j+=32768)"
+            + "s+=String.fromCharCode.apply(null,sub.subarray(j,j+32768));"
+            + "OvaBlob.chunk(" + org.json.JSONObject.quote(blobToken) + ",btoa(s));}"
+            + "OvaBlob.end(" + org.json.JSONObject.quote(blobToken) + ");"
+            + "}catch(e){OvaBlob.fail(" + org.json.JSONObject.quote(blobToken)
+            + ",''+e);}})();";
+        toast("正在保存…");
+        web.evaluateJavascript(js, null);
+    }
+    public class BlobBridge {
+        boolean check(String token) {
+            return token != null && token.equals(blobToken)
+                && System.currentTimeMillis() - blobTokenAt < 120000;
+        }
+        @JavascriptInterface public void begin(String token, String name, String mime) {
+            if (!check(token)) return;
+            try { blobSaver = new DownloadHelper.BlobSaver(BrowserActivity.this, name, mime); }
+            catch (Exception e) {
+                CrashLog.record(BrowserActivity.this, "blob 保存建临时文件失败", e);
+                runOnUiThread(() -> toast("保存失败：" + e.getMessage()));
+            }
+        }
+        @JavascriptInterface public void chunk(String token, String b64) {
+            if (!check(token) || blobSaver == null) return;
+            try { blobSaver.chunk(b64); }
+            catch (Exception e) {
+                CrashLog.record(BrowserActivity.this, "blob 分块写入失败", e);
+                blobSaver.abort(e.getMessage()); blobSaver = null;
+            }
+        }
+        @JavascriptInterface public void end(String token) {
+            if (!check(token) || blobSaver == null) return;
+            DownloadHelper.BlobSaver s = blobSaver; blobSaver = null; blobToken = null;
+            s.finish(blobToGallery, (ok, name, uri, m, err) -> {});
+        }
+        @JavascriptInterface public void fail(String token, String err) {
+            if (!check(token)) return;
+            if (blobSaver != null) { blobSaver.abort(err); blobSaver = null; }
+            else runOnUiThread(() -> toast("保存失败：" + err));
+            blobToken = null;
+        }
+    }
+    void imageMenu(String img, String href) {
+        java.util.List<String> items = new java.util.ArrayList<>();
+        items.add("保存图片到相册");
+        items.add("复制图片链接");
+        items.add("打开图片");
+        if (href != null && !href.isEmpty() && !href.equals(img)) items.add("打开图片所在链接");
+        String[] arr = items.toArray(new String[0]);
+        android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setCustomTitle(ui.dialogHeader(this, "图片",
+                ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
+            .setItems(arr, (d, w) -> {
+                String item = arr[w];
+                if ("保存图片到相册".equals(item)) startDownload(img, null, null, true);
+                else if ("复制图片链接".equals(item)) copyText(img, "图片链接已复制");
+                else if ("打开图片".equals(item)) web.loadUrl(img);
+                else if (href != null) web.loadUrl(href);
+            }).create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
+    void linkMenu(String link) {
+        String[] arr = {"打开链接", "复制链接", "下载链接文件"};
+        android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setCustomTitle(ui.dialogHeader(this, "链接",
+                ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
+            .setItems(arr, (d, w) -> {
+                if (w == 0) web.loadUrl(link);
+                else if (w == 1) copyText(link, "链接已复制");
+                else startDownload(link, null, null, false);
+            }).create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
+    void copyText(String text, String msg) {
+        android.content.ClipboardManager cm =
+            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(
+            android.content.ClipData.newPlainText("url", text));
+        toast(msg);
     }
     void switchEnv() {
         java.util.List<Store.Env> envs = Store.load(this);

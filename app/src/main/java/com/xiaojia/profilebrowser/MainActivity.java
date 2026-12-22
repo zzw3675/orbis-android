@@ -248,6 +248,8 @@ public class MainActivity extends Activity {
         TextView msg = ui.tv(this, "每环境独立进程隔离登录态，内置 sing-box 内核绑节点换 IP，"
                 + "不用开系统代理。\n\n点环境行进入；左滑编辑、右滑打开；长按或点 ⋯ "
                 + "编辑/复制账号/复制节点/删除。新建时选平台自动填网址，节点链接粘贴自动识别。\n\n"
+                + "网页里点下载链接、长按图片保存到相册、长按链接下载文件，"
+                + "下载走本环境节点并带登录态。\n\n"
                 + "同时最多开 8 个环境。指纹微扰默认关。常规 WebView 隔离，不碰底层。\n\n"
                 + "闪退过的话，点下面「崩溃日志」能看最近崩溃原因（已脱敏，不含节点/订阅/密码），"
                 + "复制发给小葭就能定位。", 14, ui.text);
@@ -255,7 +257,7 @@ public class MainActivity extends Activity {
         ui.pad(msg, this, 20, 14, 20, 18);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
-            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.7", msg,
+            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.9", msg,
                 ui.headerBtn(this, "崩溃日志", 0, v -> { holder[0].dismiss(); crashLogDialog(); }),
                 ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
             .create();
