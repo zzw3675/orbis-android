@@ -27,6 +27,8 @@ public class BrowserActivity extends Activity {
     PermissionRequest pendingPerm;
     Runnable pendingDownload; // API26-28 等存储权限的下载
     String blobToken; long blobTokenAt; DownloadHelper.BlobSaver blobSaver; boolean blobToGallery;
+    // 页面内保存兜底的上下文：失败后决定走选图/复制链接，不再只报一句 fetch 失败
+    String pageSaveUrl, pageSaveName, pageSaveMime; boolean pageSaveLast;
     ValueCallback<Uri[]> fileCallback;
     Uri captureUri;
     View customView; WebChromeClient.CustomViewCallback customCb;
@@ -253,6 +255,7 @@ public class BrowserActivity extends Activity {
                 progress.setVisibility(View.VISIBLE);
                 progress.setIndeterminate(true);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
+                injectBlobHook(v);
             }
             // 渲染进程崩溃（内存不足/页面太重最常见）：默认行为是整进程被杀=闪退。
             // 这里接住，保存当前网址后重建本环境页面恢复，不退回桌面。
@@ -276,6 +279,7 @@ public class BrowserActivity extends Activity {
                 progress.setVisibility(View.GONE);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
                 if (fingerprint) v.evaluateJavascript(Fingerprint.script(seed), null);
+                injectBlobHook(v);
                 // 登录跳转完成即落盘；SPA 随后写 token 再延迟落一次
                 flushLoginState();
                 flushHandler.removeCallbacks(delayedFlush);
@@ -635,29 +639,48 @@ public class BrowserActivity extends Activity {
         }
     }
 
-    /** 统一下载入口：http(s) 走环境代理带 Cookie；blob:/data: 网页内生成
-        的图片文件走 JS 分块/解码保存。toGallery=长按保存图片进相册。 */
+    /** 统一下载入口，多级兜底（v0.4.10 修 Muse 图片保存失败）：
+        blob: 站点下载按钮常在点击后立刻 revokeObjectURL，旧版再 fetch
+        就 TypeError: Failed to fetch。现在页面加载时就钩住
+        createObjectURL 缓存 Blob 本体，revoke 后仍可读；缓存没有再走
+        canvas 导出页面已显示的图片 → fetch(credentials) 各种模式 → XHR；
+        还失败就弹页面图片列表让用户选一张存。
+        http(s): 先原生走环境代理带 Cookie 直抓（原图字节、401/403 降级
+        重试），失败再页面内 canvas/fetch/XHR，最后给原因+复制链接。 */
     void startDownload(String url, String disposition, String mime, boolean toGallery) {
+        startDownload(url, disposition, mime, toGallery, false);
+    }
+    void startDownload(String url, String disposition, String mime, boolean toGallery,
+            boolean lastResort) {
         if (url == null || url.isEmpty()) { toast("这个链接下载不了"); return; }
         askNotifPerm();
         Runnable go = () -> {
-            if (url.startsWith("blob:")) { saveBlob(url, disposition, mime, toGallery); return; }
+            if (url.startsWith("blob:")) {
+                saveViaPage(url, disposition, mime, toGallery, lastResort); return;
+            }
             if (url.startsWith("data:")) {
                 DownloadHelper.saveDataUrl(this, url, disposition, mime, toGallery,
-                    (ok, name, uri, m, err) -> {});
+                    (ok, name, uri, m, err) -> {
+                        if (!ok) runOnUiThread(() ->
+                            saveFailedDialog(url, err, toGallery, lastResort));
+                    });
                 return;
             }
             if (!url.startsWith("http://") && !url.startsWith("https://")) {
                 toast("这种链接下载不了：" + url.substring(0, Math.min(40, url.length())));
                 return;
             }
-            String cookie = null;
-            try { cookie = CookieManager.getInstance().getCookie(url); }
-            catch (Exception ignored) {}
+            // 图片域名和页面域名不同时，两边的 Cookie 都带上（CDN 鉴权常用）
+            String cookie = mergedCookie(url);
             DownloadHelper.downloadHttp(this, url,
                 web == null ? null : web.getSettings().getUserAgentString(),
                 disposition, mime, web == null ? null : web.getUrl(), cookie,
-                envProxy(), toGallery, (ok, name, uri, m, err) -> {});
+                envProxy(), toGallery, true, (ok, name, uri, m, err) -> {
+                    if (!ok) runOnUiThread(() -> {
+                        toast("直抓失败，改从页面里保存…");
+                        saveViaPage(url, disposition, mime, toGallery, lastResort);
+                    });
+                });
         };
         // API29+ MediaStore 免权限；API26-28 写公共目录要存储权限
         if (android.os.Build.VERSION.SDK_INT < 29
@@ -670,29 +693,98 @@ public class BrowserActivity extends Activity {
         }
         go.run();
     }
+    String mergedCookie(String url) {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String a = cm.getCookie(url);
+            String page = web == null ? null : web.getUrl();
+            String b = (page == null || page.equals(url)) ? null : cm.getCookie(page);
+            if (a == null || a.isEmpty()) return b;
+            if (b == null || b.isEmpty() || a.contains(b)) return a;
+            return a + "; " + b;
+        } catch (Exception e) { return null; }
+    }
     void askNotifPerm() {
         if (android.os.Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
             try { requestPermissions(
-                new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1004); }
-            catch (Exception ignored) {}
+                new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1004);
+            } catch (Exception ignored) {}
         }
     }
-    /** blob: 图片/文件：页面里 fetch 成 blob，分块 base64 经 JS 桥送回落盘。
-        桥用一次性 token 守门，网页自己调不动（token 只在这次注入的脚本里）。 */
-    void saveBlob(String url, String disposition, String mime, boolean toGallery) {
+    /** 钩住 URL.createObjectURL 缓存 Blob 本体（上限 30 个，旧的淘汰）。
+        站点下载流程常是 create → a.click() → 立刻 revoke，DownloadListener
+        拿到 blob 地址时它已经死了，fetch 必挂；缓存里留着 Blob 引用，
+        revoke 后照样能读。只缓存不改站点语义，revoke 照常执行。 */
+    void injectBlobHook(WebView v) {
+        try {
+            v.evaluateJavascript("(function(){try{"
+                + "if(window.__ovaHooked)return;window.__ovaHooked=1;"
+                + "window.__ovaBlobs=new Map();"
+                + "var co=URL.createObjectURL.bind(URL);"
+                + "URL.createObjectURL=function(o){var u=co(o);try{"
+                + "if(o&&o.size>0&&o.size<314572800){window.__ovaBlobs.set(u,o);"
+                + "while(window.__ovaBlobs.size>30){var k=window.__ovaBlobs.keys().next().value;"
+                + "window.__ovaBlobs.delete(k);}}}catch(e){}return u;};"
+                + "}catch(e){}})();", null);
+        } catch (Exception ignored) {}
+    }
+    /** 页面内保存：缓存 Blob → canvas 导出已显示图片 → fetch 多模式 →
+        XHR，分块 base64 经 JS 桥落盘。桥用一次性 token 守门。 */
+    void saveViaPage(String url, String disposition, String mime, boolean toGallery,
+            boolean lastResort) {
         blobToken = java.util.UUID.randomUUID().toString();
         blobTokenAt = System.currentTimeMillis();
         blobToGallery = toGallery;
+        pageSaveUrl = url; pageSaveMime = mime; pageSaveLast = lastResort;
         String name = "";
         try {
             String n = URLUtil.guessFileName(url, disposition, mime);
             if (n != null && !"downloadfile.bin".equals(n)) name = n;
         } catch (Exception ignored) {}
-        String js = "(async()=>{try{"
-            + "const r=await fetch(" + org.json.JSONObject.quote(url) + ");"
-            + "const b=await r.blob();"
+        pageSaveName = name;
+        String q = org.json.JSONObject.quote(url);
+        String js = "(async()=>{const U=" + q + ";const errs=[];let b=null;"
+            + "const good=(x,stage)=>{if(!x||!x.size)throw new Error(stage+'空文件');"
+            + (toGallery
+                ? "if(x.type&&x.type.indexOf('text/html')===0)"
+                  + "throw new Error(stage+'返回网页不是图片');"
+                : "")
+            + "return x;};"
+            // 1) createObjectURL 缓存（revoke 后仍可读，Muse 下载按钮走这条）
+            + "try{if(window.__ovaBlobs&&window.__ovaBlobs.has(U))"
+            + "b=good(window.__ovaBlobs.get(U),'缓存');}catch(e){errs.push('缓存:'+e.message);}"
+            // 2) canvas 导出页面里已显示的这张图（同源/blob 不污染；跨域污染跳过）
+            + "if(!b){try{const imgs=[...document.images];"
+            + "const path=u=>{try{return new URL(u,location.href).pathname;}catch(e){return u;}};"
+            + "let im=imgs.find(i=>(i.currentSrc||i.src)===U)"
+            + "||imgs.find(i=>path(i.currentSrc||i.src)===path(U)&&i.naturalWidth>0);"
+            + "if(im&&im.naturalWidth>0){const c=document.createElement('canvas');"
+            + "c.width=im.naturalWidth;c.height=im.naturalHeight;"
+            + "c.getContext('2d').drawImage(im,0,0);"
+            + "b=good(await new Promise(r=>c.toBlob(r,'image/png')),'canvas');}"
+            + "else errs.push('canvas:页面里没找到这张图');"
+            + "}catch(e){errs.push('canvas:'+e.message);}}"
+            // 3) fetch：带登录态优先，模式逐级降级（CORS 拦时换模式再试）
+            + "if(!b){const opts=[{credentials:'include',mode:'cors'},"
+            + "{credentials:'include'},{credentials:'same-origin'},"
+            + "{credentials:'include',mode:'no-cors'}];"
+            + "for(const o of opts){try{const r=await fetch(U,o);"
+            + "const x=await r.blob();"
+            + "if(x&&x.size>0&&(r.ok||r.type==='opaque')){b=good(x,'fetch');break;}"
+            + "errs.push('fetch:HTTP '+r.status);"
+            + "}catch(e){errs.push('fetch:'+e.message);}}}"
+            // 4) XHR 带登录态
+            + "if(!b){try{b=good(await new Promise((res,rej)=>{"
+            + "const x=new XMLHttpRequest();x.open('GET',U,true);"
+            + "x.responseType='blob';x.withCredentials=true;x.timeout=60000;"
+            + "x.onload=()=>{(x.status>=200&&x.status<300)?res(x.response)"
+            + ":rej(new Error('HTTP '+x.status));};"
+            + "x.onerror=()=>rej(new Error('网络错误'));"
+            + "x.ontimeout=()=>rej(new Error('超时'));x.send();}),'XHR');"
+            + "}catch(e){errs.push('XHR:'+e.message);}}"
+            + "if(!b)throw new Error(errs.join('；'));"
             + "OvaBlob.begin(" + org.json.JSONObject.quote(blobToken) + ","
             + org.json.JSONObject.quote(name) + ",b.type||"
             + org.json.JSONObject.quote(mime == null ? "" : mime) + ");"
@@ -703,22 +795,23 @@ public class BrowserActivity extends Activity {
             + "s+=String.fromCharCode.apply(null,sub.subarray(j,j+32768));"
             + "OvaBlob.chunk(" + org.json.JSONObject.quote(blobToken) + ",btoa(s));}"
             + "OvaBlob.end(" + org.json.JSONObject.quote(blobToken) + ");"
-            + "}catch(e){OvaBlob.fail(" + org.json.JSONObject.quote(blobToken)
-            + ",''+e);}})();";
+            + "})().catch(e=>{try{OvaBlob.fail("
+            + org.json.JSONObject.quote(blobToken) + ",''+(e&&e.message||e));}catch(_){}});";
         toast("正在保存…");
         web.evaluateJavascript(js, null);
     }
     public class BlobBridge {
         boolean check(String token) {
             return token != null && token.equals(blobToken)
-                && System.currentTimeMillis() - blobTokenAt < 120000;
+                && System.currentTimeMillis() - blobTokenAt < 180000;
         }
         @JavascriptInterface public void begin(String token, String name, String mime) {
             if (!check(token)) return;
             try { blobSaver = new DownloadHelper.BlobSaver(BrowserActivity.this, name, mime); }
             catch (Exception e) {
                 CrashLog.record(BrowserActivity.this, "blob 保存建临时文件失败", e);
-                runOnUiThread(() -> toast("保存失败：" + e.getMessage()));
+                runOnUiThread(() -> saveFailedDialog(pageSaveUrl,
+                    "建临时文件失败：" + e.getMessage(), blobToGallery, pageSaveLast));
             }
         }
         @JavascriptInterface public void chunk(String token, String b64) {
@@ -726,20 +819,90 @@ public class BrowserActivity extends Activity {
             try { blobSaver.chunk(b64); }
             catch (Exception e) {
                 CrashLog.record(BrowserActivity.this, "blob 分块写入失败", e);
-                blobSaver.abort(e.getMessage()); blobSaver = null;
+                blobSaver.abort(e.getMessage(), true); blobSaver = null;
+                runOnUiThread(() -> saveFailedDialog(pageSaveUrl,
+                    "写入失败：" + e.getMessage(), blobToGallery, pageSaveLast));
             }
         }
         @JavascriptInterface public void end(String token) {
             if (!check(token) || blobSaver == null) return;
             DownloadHelper.BlobSaver s = blobSaver; blobSaver = null; blobToken = null;
-            s.finish(blobToGallery, (ok, name, uri, m, err) -> {});
+            s.finish(blobToGallery, (ok, name, uri, m, err) -> {
+                if (!ok) runOnUiThread(() -> saveFailedDialog(pageSaveUrl, err,
+                    blobToGallery, pageSaveLast));
+            });
         }
         @JavascriptInterface public void fail(String token, String err) {
             if (!check(token)) return;
-            if (blobSaver != null) { blobSaver.abort(err); blobSaver = null; }
-            else runOnUiThread(() -> toast("保存失败：" + err));
+            if (blobSaver != null) { blobSaver.abort(err, true); blobSaver = null; }
             blobToken = null;
+            String url = pageSaveUrl; boolean gal = blobToGallery, last = pageSaveLast;
+            runOnUiThread(() -> saveFailedDialog(url, err, gal, last));
         }
+    }
+    /** 保存全链路失败：给具体原因 + 复制链接 + 选页面图片兜底，
+        不再只弹一句 TypeError。blob 链接复制了多半已失效，如实说明。 */
+    void saveFailedDialog(String url, String err, boolean toGallery, boolean lastResort) {
+        if (isFinishing() || isDestroyed()) return;
+        String reason = (err == null || err.isEmpty()) ? "未知原因" : err;
+        if (reason.length() > 300) reason = reason.substring(0, 300) + "…";
+        boolean isBlob = url != null && url.startsWith("blob:");
+        String msg = "原因：" + reason
+            + (isBlob ? "\n\n这是网页临时生成的链接，可能已被站点撤销。"
+                      : "\n\n链接可能已过期，或站点拦了下载。");
+        android.app.AlertDialog.Builder bd = new android.app.AlertDialog.Builder(this)
+            .setTitle("保存失败")
+            .setMessage(msg)
+            .setNegativeButton("关闭", null);
+        if (url != null && !url.isEmpty())
+            bd.setNeutralButton("复制链接", (d, w) -> copyText(url, "链接已复制"));
+        if (!lastResort)
+            bd.setPositiveButton("选页面图片保存", (d, w) -> pickPageImage());
+        android.app.AlertDialog dlg = bd.create();
+        ui.showTop(this, dlg);
+    }
+    /** 兜底选图：列出页面里的大图（尺寸+域名），用户选一张走完整保存链路。
+        站点下载按钮的 blob 已死时，图本身通常还显示在页面里。 */
+    void pickPageImage() {
+        if (web == null) return;
+        String js = "(function(){try{const seen={};const out=[];"
+            + "for(const i of document.images){const u=i.currentSrc||i.src;"
+            + "if(!u||seen[u])continue;seen[u]=1;"
+            + "const w=i.naturalWidth||0,h=i.naturalHeight||0;"
+            + "if(w<80||h<80)continue;"
+            + "out.push({u:u,w:w,h:h});}"
+            + "out.sort((a,b)=>b.w*b.h-a.w*a.h);"
+            + "return JSON.stringify(out.slice(0,12));"
+            + "}catch(e){return '[]';}})();";
+        web.evaluateJavascript(js, value -> {
+            try {
+                String json = new org.json.JSONTokener(value).nextValue().toString();
+                org.json.JSONArray arr = new org.json.JSONArray(json);
+                if (arr.length() == 0) { toast("页面里没找到可保存的图片"); return; }
+                String[] items = new String[arr.length()];
+                String[] urls = new String[arr.length()];
+                for (int i = 0; i < arr.length(); i++) {
+                    org.json.JSONObject o = arr.getJSONObject(i);
+                    urls[i] = o.getString("u");
+                    String host = urls[i].startsWith("blob:") ? "页面生成图"
+                        : urls[i].startsWith("data:") ? "内嵌图"
+                        : android.net.Uri.parse(urls[i]).getHost();
+                    items[i] = "图片 " + (i + 1) + " · " + o.getInt("w") + "×"
+                        + o.getInt("h") + (host == null ? "" : " · " + host);
+                }
+                android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+                android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+                    .setCustomTitle(ui.dialogHeader(this, "选一张保存到相册",
+                        ui.headerBtn(this, "关闭", 0, v -> holder[0].dismiss())))
+                    .setItems(items, (d, w) ->
+                        startDownload(urls[w], null, null, true, true)).create();
+                holder[0] = dlg;
+                ui.showTop(this, dlg);
+            } catch (Exception e) {
+                CrashLog.record(this, "列页面图片失败", e);
+                toast("列不出页面图片");
+            }
+        });
     }
     void imageMenu(String img, String href) {
         java.util.List<String> items = new java.util.ArrayList<>();

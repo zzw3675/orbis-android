@@ -36,66 +36,110 @@ public class DownloadHelper {
     public interface Done { void onDone(boolean ok, String name, Uri uri, String mime, String err); }
 
     /** http/https 下载。toGallery=true 存相册 Pictures/Ova，否则存 Download/Ova
-        （mime 是图片时自动进相册）。cookie/referer/ua 由调用方从 WebView 取。 */
+        （mime 是图片时自动进相册）。cookie/referer/ua 由调用方从 WebView 取。
+        suppressFail=true 时失败不弹 toast/通知（调用方还要走页面内兜底，
+        最终失败由调用方统一提示，避免先报失败后又成功）。 */
     public static void downloadHttp(Context ctx, String url, String ua, String disposition,
             String mime, String referer, String cookie, Proxy proxy, boolean toGallery,
             Done done) {
+        downloadHttp(ctx, url, ua, disposition, mime, referer, cookie, proxy, toGallery,
+            false, done);
+    }
+    public static void downloadHttp(Context ctx, String url, String ua, String disposition,
+            String mime, String referer, String cookie, Proxy proxy, boolean toGallery,
+            boolean suppressFail, Done done) {
         Context app = ctx.getApplicationContext();
         int id = SEQ.incrementAndGet();
         String guess = guessName(url, disposition, mime);
         notifyProgress(app, id, guess, -1);
         toast(app, "开始下载：" + guess);
         new Thread(() -> {
-            HttpURLConnection conn = null;
-            try {
-                String cur = url;
-                for (int hop = 0; hop <= 8; hop++) {
-                    URL u = new URL(cur);
-                    conn = (HttpURLConnection) (proxy == null
-                        ? u.openConnection() : u.openConnection(proxy));
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(20000);
-                    conn.setReadTimeout(60000);
-                    if (ua != null && !ua.isEmpty()) conn.setRequestProperty("User-Agent", ua);
-                    if (referer != null && !referer.isEmpty())
-                        conn.setRequestProperty("Referer", referer);
-                    if (cookie != null && !cookie.isEmpty())
-                        conn.setRequestProperty("Cookie", cookie);
-                    conn.setRequestProperty("Accept", "*/*");
-                    int code = conn.getResponseCode();
-                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                        String loc = conn.getHeaderField("Location");
-                        conn.disconnect(); conn = null;
-                        if (loc == null || loc.isEmpty()) throw new IOException("重定向无地址");
-                        cur = new URL(u, loc).toString();
-                        continue;
-                    }
-                    if (code < 200 || code >= 300)
-                        throw new IOException("服务器返回 HTTP " + code
-                            + (code == 401 || code == 403 ? "（可能要登录或链接已过期）" : ""));
-                    String realMime = cleanMime(conn.getContentType());
-                    if (realMime == null) realMime = cleanMime(mime);
-                    String name = guessName(cur, conn.getHeaderField("Content-Disposition"), realMime);
-                    long total = conn.getContentLengthLong();
-                    try (InputStream in = conn.getInputStream()) {
-                        Saved s = saveStream(app, in, name, realMime,
-                            toGallery || isImage(realMime, name), id, total);
-                        notifyDone(app, id, s.name, s.uri, s.mime);
-                        if (done != null) done.onDone(true, s.name, s.uri, s.mime, null);
-                    }
+            // 带 Cookie/Referer 先试；签名 URL 有时带 Cookie 反而 403、
+            // 防盗链有时认 Referer 不对，401/403 时依次降级重试：
+            // 去 Cookie → 去 Cookie+Referer。仍走环境代理，不漏真实 IP。
+            String[][] variants = {
+                {cookie, referer}, {null, referer}, {null, null}};
+            Exception last = null;
+            for (int v = 0; v < variants.length; v++) {
+                if (v > 0 && (variants[v][0] == null && cookie == null)
+                        && (variants[v][1] == null && referer == null)) continue;
+                try {
+                    Saved sv = fetchHttp(app, url, ua, disposition, mime,
+                        variants[v][1], variants[v][0], proxy, toGallery, id);
+                    notifyDone(app, id, sv.name, sv.uri, sv.mime);
+                    if (done != null) done.onDone(true, sv.name, sv.uri, sv.mime, null);
                     return;
+                } catch (Exception e) {
+                    last = e;
+                    String m = e.getMessage() == null ? "" : e.getMessage();
+                    boolean auth = m.contains("HTTP 401") || m.contains("HTTP 403")
+                        || m.contains("不是图片");
+                    if (!auth) break; // 网络/空文件等错误换头也没用，直接报
                 }
-                throw new IOException("重定向次数太多");
-            } catch (Exception e) {
-                CrashLog.record(app, "下载失败 " + guess, e);
-                String err = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            CrashLog.record(app, "下载失败 " + guess, last);
+            String err = last == null ? "未知错误"
+                : (last.getMessage() == null ? last.toString() : last.getMessage());
+            if (!suppressFail) {
                 notifyFail(app, id, guess, err);
                 toast(app, "下载失败：" + err);
-                if (done != null) done.onDone(false, guess, null, mime, err);
-            } finally {
-                if (conn != null) conn.disconnect();
+            } else {
+                // 兜底还要继续，先撤掉进度通知，免得一直转圈
+                try { NotificationManager nm = nm(app); if (nm != null) nm.cancel(id); }
+                catch (Exception ignored) {}
             }
+            if (done != null) done.onDone(false, guess, null, mime, err);
         }).start();
+    }
+    static Saved fetchHttp(Context app, String url, String ua, String disposition,
+            String mime, String referer, String cookie, Proxy proxy,
+            boolean toGallery, int id) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            String cur = url;
+            for (int hop = 0; hop <= 8; hop++) {
+                URL u = new URL(cur);
+                conn = (HttpURLConnection) (proxy == null
+                    ? u.openConnection() : u.openConnection(proxy));
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(20000);
+                conn.setReadTimeout(60000);
+                if (ua != null && !ua.isEmpty()) conn.setRequestProperty("User-Agent", ua);
+                if (referer != null && !referer.isEmpty())
+                    conn.setRequestProperty("Referer", referer);
+                if (cookie != null && !cookie.isEmpty())
+                    conn.setRequestProperty("Cookie", cookie);
+                conn.setRequestProperty("Accept",
+                    toGallery ? "image/avif,image/webp,image/png,image/jpeg,*/*"
+                              : "*/*");
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect(); conn = null;
+                    if (loc == null || loc.isEmpty()) throw new IOException("重定向无地址");
+                    cur = new URL(u, loc).toString();
+                    continue;
+                }
+                if (code < 200 || code >= 300)
+                    throw new IOException("服务器返回 HTTP " + code
+                        + (code == 401 || code == 403 ? "（可能要登录或链接已过期）" : ""));
+                String realMime = cleanMime(conn.getContentType());
+                if (realMime == null) realMime = cleanMime(mime);
+                // 签名过期/要登录时常返回 200 的网页，存下来是假图片，判失败走兜底
+                if (toGallery && realMime != null && !realMime.startsWith("image/")
+                        && !"application/octet-stream".equals(realMime))
+                    throw new IOException("服务器返回的是网页不是图片（链接可能已过期或要登录）");
+                String name = guessName(cur, conn.getHeaderField("Content-Disposition"), realMime);
+                long total = conn.getContentLengthLong();
+                try (InputStream in = conn.getInputStream()) {
+                    return saveStream(app, in, name, realMime,
+                        toGallery || isImage(realMime, name), id, total);
+                }
+            }
+            throw new IOException("重定向次数太多");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /** data: URL（网页内嵌图片/文件）直接解码保存。 */
@@ -140,6 +184,19 @@ public class DownloadHelper {
             this.mime = cleanMime(mime);
             this.name = guessName(null, null, this.mime);
             if (name != null && !name.trim().isEmpty()) this.name = sanitize(name.trim());
+            // canvas 导出是 png、原名可能是 .jpg：扩展名跟真实 mime 对齐
+            if (this.mime != null && this.mime.startsWith("image/")) {
+                String ext = MimeTypeMap.getSingleton()
+                    .getExtensionFromMimeType(this.mime);
+                if ("jpeg".equals(ext)) ext = "jpg";
+                int dot = this.name.lastIndexOf('.');
+                if (ext != null && dot > 0
+                        && !this.name.substring(dot + 1).equalsIgnoreCase(ext)
+                        && !("jpg".equalsIgnoreCase(ext)
+                            && "jpeg".equalsIgnoreCase(this.name.substring(dot + 1))))
+                    this.name = this.name.substring(0, dot) + "." + ext;
+                else if (ext != null && dot < 0) this.name = this.name + "." + ext;
+            }
             tmp = File.createTempFile("ova_blob_", ".part", app.getCacheDir());
             out = new BufferedOutputStream(new FileOutputStream(tmp));
             notifyProgress(app, id, this.name, -1);
@@ -152,6 +209,7 @@ public class DownloadHelper {
             new Thread(() -> {
                 try {
                     out.close(); out = null;
+                    if (written <= 0) throw new IOException("页面给的是空文件");
                     try (InputStream in = new BufferedInputStream(new FileInputStream(tmp))) {
                         Saved s = saveStream(app, in, name, mime,
                             toGallery || isImage(mime, name), id, written);
@@ -167,9 +225,15 @@ public class DownloadHelper {
                 } finally { tmp.delete(); }
             }).start();
         }
-        public synchronized void abort(String err) {
+        public synchronized void abort(String err) { abort(err, false); }
+        public synchronized void abort(String err, boolean quiet) {
             try { if (out != null) out.close(); } catch (Exception ignored) {}
             tmp.delete();
+            if (quiet) {
+                try { NotificationManager nm = nm(app); if (nm != null) nm.cancel(id); }
+                catch (Exception ignored) {}
+                return;
+            }
             notifyFail(app, id, name, err);
             toast(app, "保存失败：" + err);
         }
@@ -200,7 +264,8 @@ public class DownloadHelper {
             try {
                 try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
                     if (out == null) throw new IOException("打不开保存位置");
-                    copyWithProgress(app, in, out, notifId, name, total);
+                    if (copyWithProgress(app, in, out, notifId, name, total) <= 0)
+                        throw new IOException("下载到空文件（链接可能已过期）");
                 }
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.MediaColumns.IS_PENDING, 0);
@@ -222,7 +287,8 @@ public class DownloadHelper {
             if (!dir.exists() && !dir.mkdirs()) throw new IOException("建不了保存目录");
             File f = dedupe(new File(dir, name));
             try (OutputStream out = new BufferedOutputStream(new FileOutputStream(f))) {
-                copyWithProgress(app, in, out, notifId, name, total);
+                if (copyWithProgress(app, in, out, notifId, name, total) <= 0)
+                    throw new IOException("下载到空文件（链接可能已过期）");
             } catch (IOException e) { f.delete(); throw e; }
             s.name = f.getName(); s.uri = Uri.fromFile(f);
             MediaScannerConnection.scanFile(app, new String[]{f.getAbsolutePath()},
@@ -231,7 +297,7 @@ public class DownloadHelper {
         }
     }
 
-    static void copyWithProgress(Context app, InputStream in, OutputStream out,
+    static long copyWithProgress(Context app, InputStream in, OutputStream out,
             int notifId, String name, long total) throws IOException {
         byte[] buf = new byte[64 * 1024];
         long doneBytes = 0; int lastPct = -1; long lastAt = 0;
@@ -249,6 +315,7 @@ public class DownloadHelper {
             }
         }
         out.flush();
+        return doneBytes;
     }
 
     // ---------- 文件名 / MIME ----------
