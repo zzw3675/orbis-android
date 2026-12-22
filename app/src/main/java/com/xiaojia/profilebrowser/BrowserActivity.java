@@ -36,6 +36,15 @@ public class BrowserActivity extends Activity {
     View topBar, addrBar, footBar, footLineView; TextView fullBtn;
     boolean immersive;
     int proxyGen; // 切换节点时递增，旧的启动线程结果作废
+    // 页面连接看门狗：主框架长时间没加载完就弹重试/切节点，不无限转圈
+    boolean pageFinished; String loadingUrl; int connDialogGen = -1;
+    final Runnable loadWatchdog = () -> {
+        if (pageFinished || isFinishing() || isDestroyed()) return;
+        showConnProblem("连接超时",
+            "页面 25 秒还没连上，可能是节点出口不通或网络太慢。\n"
+            + "可以重试、换个节点，或继续等一会儿。",
+            loadingUrl == null ? startUrl : loadingUrl);
+    };
     static String suffixEnvId; // 本进程已绑定的数据目录环境（setDataDirectorySuffix 每进程只能调一次）
     static int renderCrashes; // 本进程渲染崩溃次数，防恢复死循环
     static int activityGen; // 本进程 Activity 代次：延迟杀进程前核对，防误杀快速重进的新会话
@@ -256,6 +265,24 @@ public class BrowserActivity extends Activity {
                 progress.setIndeterminate(true);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
                 injectBlobHook(v);
+                // 连接看门狗：主框架 25 秒没加载完弹重试/切节点，不无限转圈
+                pageFinished = false; loadingUrl = url;
+                flushHandler.removeCallbacks(loadWatchdog);
+                flushHandler.postDelayed(loadWatchdog, 25000);
+            }
+            @Override public void onReceivedError(WebView v, WebResourceRequest req,
+                    WebResourceError err) {
+                // 只管主框架：子资源（图片/脚本）失败不弹窗打扰
+                if (req == null || !req.isForMainFrame()) return;
+                pageFinished = true;
+                flushHandler.removeCallbacks(loadWatchdog);
+                progress.setVisibility(View.GONE);
+                String desc = err == null ? "" : String.valueOf(err.getDescription());
+                String url = req.getUrl() == null ? startUrl : req.getUrl().toString();
+                showConnProblem("页面连不上",
+                    "连接失败" + (desc.isEmpty() || "null".equals(desc) ? "" : "：" + desc)
+                    + "\n可能是节点出口不通。可以重试、换个节点，或继续等。",
+                    url);
             }
             // 渲染进程崩溃（内存不足/页面太重最常见）：默认行为是整进程被杀=闪退。
             // 这里接住，保存当前网址后重建本环境页面恢复，不退回桌面。
@@ -276,6 +303,8 @@ public class BrowserActivity extends Activity {
                 return true;
             }
             @Override public void onPageFinished(WebView v, String url) {
+                pageFinished = true;
+                flushHandler.removeCallbacks(loadWatchdog);
                 progress.setVisibility(View.GONE);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
                 if (fingerprint) v.evaluateJavascript(Fingerprint.script(seed), null);
@@ -1080,49 +1109,141 @@ public class BrowserActivity extends Activity {
                     runOnUiThread(() -> {
                         if (gen != proxyGen || isFinishing()) return;
                         if (ok) {
-                            setWebProxy("http://127.0.0.1:" + localPort);
-                            setStatus("节点「" + currentNodeLabel() + "」已连接", ui.accent);
+                            // 本地端口起来 ≠ 节点出口通。先等代理设置
+                            // 真正生效，再探出口，通了才加载页面。
+                            setStatus("节点「" + currentNodeLabel() + "」检测出口…", ui.warn);
+                            applyProxyThen("http://127.0.0.1:" + localPort, gen,
+                                () -> probeThenLoad(targetUrl, gen));
                         } else {
-                            clearWebProxy();
-                            setStatus("节点启动失败 · 直连打开", ui.danger);
+                            setStatus("节点启动失败", ui.danger);
+                            showConnProblem("节点启动失败",
+                                "节点「" + currentNodeLabel() + "」没启动起来。"
+                                + "\n可以重试，或换个节点。",
+                                targetUrl);
                         }
-                        web.loadUrl(targetUrl);
-                        autoVerifyIp();
                     });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
                         if (gen != proxyGen || isFinishing()) return;
-                        clearWebProxy();
                         setStatus("节点错误: " + e.getMessage(), ui.danger);
-                        web.loadUrl(targetUrl);
-                        autoVerifyIp();
+                        showConnProblem("节点错误",
+                            "节点「" + currentNodeLabel() + "」出错：" + e.getMessage()
+                            + "\n可以重试，或换个节点。",
+                            targetUrl);
                     });
                 }
             }).start();
         } else if (proxy != null && !proxy.trim().isEmpty()) {
-            setWebProxy(proxy.trim());
-            setStatus("代理 " + proxy.trim(), ui.accent);
-            web.loadUrl(targetUrl);
-            autoVerifyIp();
+            setStatus("代理检测出口…", ui.warn);
+            applyProxyThen(proxy.trim(), gen, () -> probeThenLoad(targetUrl, gen));
         } else {
-            clearWebProxy();
-            setStatus("直连（未绑节点）", ui.faint);
-            web.loadUrl(targetUrl);
-            autoVerifyIp();
+            applyProxyThen(null, gen, () -> {
+                setStatus("直连（未绑节点）", ui.faint);
+                web.loadUrl(targetUrl);
+                autoVerifyIp();
+            });
         }
     }
-    void clearWebProxy() {
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return;
-        ProxyController.getInstance().clearProxyOverride(
-            command -> new Thread(command).start(), () -> {});
-    }
-    void setWebProxy(String rule) {
+    /** 设置/清除 WebView 代理并等它真正生效后再继续。
+        旧版 setProxyOverride 是异步的却立刻 loadUrl，页面可能沿用旧代理
+        或在代理生效前就开始连，表现为一直「正在连接」。回调不来时
+        3 秒兜底放行，不卡死。 */
+    void applyProxyThen(String rule, int gen, Runnable next) {
+        java.util.concurrent.atomic.AtomicBoolean once =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable go = () -> runOnUiThread(() -> {
+            if (!once.compareAndSet(false, true)) return;
+            if (gen != proxyGen || isFinishing() || isDestroyed() || web == null) return;
+            next.run();
+        });
+        flushHandler.postDelayed(go, 3000); // 回调丢失兜底
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            toast("此 WebView 版本不支持代理设置"); return;
+            if (rule != null) toast("此 WebView 版本不支持代理设置");
+            go.run(); return;
         }
-        ProxyConfig cfg = new ProxyConfig.Builder().addProxyRule(rule).build();
-        ProxyController.getInstance().setProxyOverride(cfg,
-            command -> new Thread(command).start(), () -> {});
+        try {
+            if (rule == null) {
+                ProxyController.getInstance().clearProxyOverride(
+                    command -> new Thread(command).start(), go);
+            } else {
+                ProxyConfig cfg = new ProxyConfig.Builder().addProxyRule(rule).build();
+                ProxyController.getInstance().setProxyOverride(cfg,
+                    command -> new Thread(command).start(), go);
+            }
+        } catch (Exception e) {
+            CrashLog.record(this, "设置 WebView 代理失败", e);
+            go.run();
+        }
+    }
+    /** 加载前探一次出口：经本环境代理请求目标站（任何 HTTP 状态都算通），
+        不通再探一个 IP 查询服务兜底（防目标站单独拦探测）。都失败就
+        弹窗让用户重试/切节点，不再把页面扔进无限「正在连接」。 */
+    void probeThenLoad(String targetUrl, int gen) {
+        new Thread(() -> {
+            String err = probeExit(targetUrl);
+            runOnUiThread(() -> {
+                if (gen != proxyGen || isFinishing() || isDestroyed() || web == null) return;
+                if (err == null) {
+                    setStatus(nodeLink != null && !nodeLink.trim().isEmpty()
+                        ? "节点「" + currentNodeLabel() + "」已连接"
+                        : "代理 " + (proxy == null ? "" : proxy.trim()), ui.accent);
+                    web.loadUrl(targetUrl);
+                    autoVerifyIp();
+                } else {
+                    setStatus("节点出口不通", ui.danger);
+                    showConnProblem("节点出口不通",
+                        "经当前节点连不上目标站（" + err + "），节点可能已失效。"
+                        + "\n换个节点再试，或重试一次。",
+                        targetUrl);
+                }
+            });
+        }).start();
+    }
+    /** 返回 null=出口通；否则返回失败原因。只在后台线程调用。 */
+    String probeExit(String targetUrl) {
+        java.net.Proxy px = envProxy();
+        String err = probeOne(targetUrl, px);
+        if (err == null) return null;
+        String err2 = probeOne("https://api.ipify.org?format=json", px);
+        return err2 == null ? null : err;
+    }
+    String probeOne(String url, java.net.Proxy px) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) (px == null
+                ? new java.net.URL(url).openConnection()
+                : new java.net.URL(url).openConnection(px));
+            c.setConnectTimeout(5000); c.setReadTimeout(5000);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Ova");
+            int code = c.getResponseCode(); // 拿到任何状态码 = 出口通
+            return code > 0 ? null : "无响应";
+        } catch (Exception e) {
+            String m = e.getMessage();
+            if (m == null || m.isEmpty()) m = e.getClass().getSimpleName();
+            return m.length() > 60 ? m.substring(0, 60) : m;
+        } finally { if (c != null) c.disconnect(); }
+    }
+    /** 连接出问题统一弹窗：重试（重启节点重连）/ 切节点 / 继续等或仍打开。
+        同一轮加载只弹一次，防看门狗与错误回调重复弹。 */
+    void showConnProblem(String title, String msg, String targetUrl) {
+        if (isFinishing() || isDestroyed()) return;
+        if (connDialogGen == proxyGen && pageFinished) return;
+        connDialogGen = proxyGen;
+        progress.setVisibility(View.GONE);
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(msg)
+            .setPositiveButton("重试", (d, w) -> {
+                connDialogGen = -1;
+                proxyGen++;
+                if (singbox != null) { singbox.destroy(); singbox = null; }
+                setupProxyAndLoad(targetUrl == null ? startUrl : targetUrl);
+            })
+            .setNeutralButton("切节点", (d, w) -> { connDialogGen = -1; switchNode(); })
+            .setNegativeButton("继续等", null)
+            .create();
+        ui.showTop(this, dlg);
     }
     void startSingbox(String link) throws Exception {
         String cfg = NodeParser.config(link, localPort);
@@ -1272,22 +1393,32 @@ public class BrowserActivity extends Activity {
         super.finish();
     }
     @Override protected void onPause() {
-        // 切后台/切出去：系统可能回收进程，先落盘再暂停 WebView
+        // 切后台/切出去：系统可能回收进程，先落盘再暂停 WebView。
+        // web.onPause() 会暂停页面 JS 定时器/连接重试，后台期间连接
+        // 本来就推进不了，看门狗同步暂停计时，免得回来误报超时。
         flushLoginState();
         flushHandler.removeCallbacks(periodicFlush);
+        flushHandler.removeCallbacks(loadWatchdog);
         if (web != null) { try { web.onPause(); } catch (Exception ignored) {} }
         super.onPause();
     }
     @Override protected void onResume() {
         super.onResume();
+        // 必须与 onPause 的 web.onPause() 成对恢复，否则页面 JS 定时器
+        // 一直停着，SPA 会永远停在「正在连接」。
         if (web != null) { try { web.onResume(); } catch (Exception ignored) {} }
         flushHandler.removeCallbacks(periodicFlush);
         flushHandler.postDelayed(periodicFlush, 10000);
+        if (!pageFinished && loadingUrl != null) {
+            flushHandler.removeCallbacks(loadWatchdog);
+            flushHandler.postDelayed(loadWatchdog, 25000);
+        }
     }
     @Override protected void onDestroy() {
         flushLoginState();
         flushHandler.removeCallbacks(delayedFlush);
         flushHandler.removeCallbacks(periodicFlush);
+        flushHandler.removeCallbacks(loadWatchdog);
         proxyGen++; // 作废在跑的启动线程
         if (fileCallback != null) {
             try { fileCallback.onReceiveValue(null); } catch (Exception ignored) {}
