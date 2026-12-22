@@ -33,6 +33,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        CrashLog.install(this);
         ui = new Ui(this);
         ui.statusBar(this);
         envs = Store.load(this);
@@ -209,16 +210,48 @@ public class MainActivity extends Activity {
         super.onWindowFocusChanged(has);
         if (has && immersive) ui.setImmersive(this, true);
     }
+    /** 崩溃日志查看/复制/清除（脱敏，不含节点订阅密码）。 */
+    void crashLogDialog() {
+        String log = CrashLog.readAll(this);
+        TextView tv = ui.tv(this, log.isEmpty()
+            ? "暂无崩溃日志。下次闪退后回来这里看，会记录时间、进程和堆栈。"
+            : log, 11.5f, ui.text);
+        tv.setTextIsSelectable(true);
+        tv.setLineSpacing(0, 1.35f);
+        ui.pad(tv, this, 18, 12, 18, 16);
+        ScrollView sv = new ScrollView(this); sv.addView(tv);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (int) (getResources().getDisplayMetrics().heightPixels * 0.62f)));
+        AlertDialog[] holder = new AlertDialog[1];
+        AlertDialog dlg = new AlertDialog.Builder(this)
+            .setView(ui.dialogShell(this, "崩溃日志（已脱敏）", sv,
+                ui.headerBtn(this, "清除", 0, v -> {
+                    CrashLog.clear(this); holder[0].dismiss(); toast("崩溃日志已清除");
+                }),
+                ui.headerBtn(this, "复制", 0, v -> {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("crash", log));
+                    toast(log.isEmpty() ? "没有日志可复制" : "崩溃日志已复制");
+                }),
+                ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
+            .create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
     void about() {
         TextView msg = ui.tv(this, "每环境独立进程隔离登录态，内置 sing-box 内核绑节点换 IP，"
                 + "不用开系统代理。\n\n点环境行进入；左滑编辑、右滑打开；长按或点 ⋯ "
                 + "编辑/复制账号/复制节点/删除。新建时选平台自动填网址，节点链接粘贴自动识别。\n\n"
-                + "同时最多开 8 个环境。指纹微扰默认关。常规 WebView 隔离，不碰底层。", 14, ui.text);
+                + "同时最多开 8 个环境。指纹微扰默认关。常规 WebView 隔离，不碰底层。\n\n"
+                + "闪退过的话，点下面「崩溃日志」能看最近崩溃原因（已脱敏，不含节点/订阅/密码），"
+                + "复制发给小葭就能定位。", 14, ui.text);
         msg.setLineSpacing(0, 1.45f);
         ui.pad(msg, this, 20, 14, 20, 18);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
-            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.4", msg,
+            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.6", msg,
+                ui.headerBtn(this, "崩溃日志", 0, v -> { holder[0].dismiss(); crashLogDialog(); }),
                 ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
             .create();
         holder[0] = dlg;
@@ -353,7 +386,7 @@ public class MainActivity extends Activity {
         ui.elevate(card, this, 1.2f);
         ui.pressable(card, 18, this);
 
-        String nm = e.name.isEmpty() ? "未命名" : e.name;
+        String nm = (e.name == null || e.name.trim().isEmpty()) ? "未命名" : e.name;
         // 头像（圆角方）；在线状态不重要，不占视觉
         FrameLayout avBox = new FrameLayout(this);
         LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(ui.dp(this,50), ui.dp(this,50));
@@ -1030,6 +1063,7 @@ public class MainActivity extends Activity {
                     String content = SubscriptionImporter.fetch(url);
                     List<String> links = SubscriptionImporter.extractLinks(content);
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         subBtn.setEnabled(true);
                         subBtn.setText("拉取订阅并导入节点库");
                         if (links.isEmpty()) {
@@ -1043,6 +1077,7 @@ public class MainActivity extends Activity {
                     });
                 } catch (Exception ex) {
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         subBtn.setEnabled(true);
                         subBtn.setText("拉取订阅并导入节点库");
                         toast(ex.getMessage() == null ? "订阅拉取失败" : ex.getMessage());
@@ -1253,6 +1288,7 @@ public class MainActivity extends Activity {
             }
             int okF = ok, failF = fail;
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 btn.setEnabled(true);
                 envs = Store.load(this);
                 render();

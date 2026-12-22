@@ -13,13 +13,13 @@
             <intent-filter><action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
-        <activity android:name=".Env0Activity" android:process=":env0" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".Env1Activity" android:process=":env1" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".Env2Activity" android:process=":env2" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".Env3Activity" android:process=":env3" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".Env4Activity" android:process=":env4" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".Env5Activity" android:process=":env5" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".Env6Activity" android:process=":env6" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".Env7Activity" android:process=":env7" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
+        <activity android:name=".Env0Activity" android:process=":env0" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
+        <activity android:name=".Env1Activity" android:process=":env1" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
+        <activity android:name=".Env2Activity" android:process=":env2" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
+        <activity android:name=".Env3Activity" android:process=":env3" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
+        <activity android:name=".Env4Activity" android:process=":env4" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
+        <activity android:name=".Env5Activity" android:process=":env5" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
+        <activity android:name=".Env6Activity" android:process=":env6" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
+        <activity android:name=".Env7Activity" android:process=":env7" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density|smallestScreenSize|screenLayout|keyboard"/>
     </application>
 </manifest>

@@ -34,8 +34,18 @@ public class Store {
     }
     public static void saveLib(Context c,List<LibNode> nodes){
         try{JSONArray a=new JSONArray();for(LibNode n:nodes)a.put(n.toJson());
-            java.nio.file.Files.write(libFile(c).toPath(),a.toString().getBytes(StandardCharsets.UTF_8));
+            writeAtomic(libFile(c),a.toString());
         }catch(Exception ignored){}
+    }
+    // 原子写：先写临时文件再改名，多进程并发/写一半被杀不会留下半截 JSON
+    // （半截文件会被 load 当空列表，随后一次保存就把环境/节点全清掉）。
+    static synchronized void writeAtomic(File f,String text) throws Exception {
+        File tmp=new File(f.getParentFile(),f.getName()+".tmp"+android.os.Process.myPid());
+        java.nio.file.Files.write(tmp.toPath(),text.getBytes(StandardCharsets.UTF_8));
+        if(!tmp.renameTo(f)){
+            java.nio.file.Files.write(f.toPath(),text.getBytes(StandardCharsets.UTF_8));
+            tmp.delete();
+        }
     }
     static File file(Context c){return new File(c.getFilesDir(),"envs.json");}
     public static List<Env> load(Context c){
@@ -48,7 +58,7 @@ public class Store {
     }
     public static void save(Context c,List<Env> envs){
         try{JSONArray a=new JSONArray();for(Env e:envs)a.put(e.toJson());
-            java.nio.file.Files.write(file(c).toPath(),a.toString().getBytes(StandardCharsets.UTF_8));
+            writeAtomic(file(c),a.toString());
         }catch(Exception ignored){}
     }
 }

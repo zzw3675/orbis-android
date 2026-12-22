@@ -32,9 +32,12 @@ public class BrowserActivity extends Activity {
     View topBar, addrBar, footBar, footLineView; TextView fullBtn;
     boolean immersive;
     int proxyGen; // 切换节点时递增，旧的启动线程结果作废
+    static String suffixEnvId; // 本进程已绑定的数据目录环境（setDataDirectorySuffix 每进程只能调一次）
+    static int renderCrashes; // 本进程渲染崩溃次数，防恢复死循环
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        CrashLog.install(this);
         Intent it = getIntent();
         envId = it.getStringExtra("id"); if (envId == null) envId = "default";
         String name = it.getStringExtra("name");
@@ -44,12 +47,31 @@ public class BrowserActivity extends Activity {
         seed = it.getLongExtra("seed", 1);
         int slot = it.getIntExtra("slot", 0);
         localPort = 18100 + slot;
-        // 必须在任何 WebView 创建前调用
-        WebView.setDataDirectorySuffix("env_" + envId);
+        // 必须在任何 WebView 创建前调用，且每进程只能调一次。
+        // 环境进程被系统缓存复用时（返回管理台再进、深色模式切换重建等）
+        // 重复调用会直接 IllegalStateException 闪退，这里守住：
+        // 同环境复用直接跳过；不同环境占用同一槽位进程则杀进程冷启动，
+        // 保证登录态隔离不串。
+        if (suffixEnvId == null) {
+            try { WebView.setDataDirectorySuffix("env_" + envId); suffixEnvId = envId; }
+            catch (IllegalStateException e) {
+                CrashLog.record(this, "setDataDirectorySuffix 冲突", e);
+                suffixEnvId = envId;
+            }
+        } else if (!suffixEnvId.equals(envId)) {
+            CrashLog.record(this, "环境进程复用冲突 suffix=" + suffixEnvId + " env=" + envId, null);
+            Intent again = new Intent(getIntent());
+            again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(again);
+            finish();
+            new android.os.Handler(getMainLooper()).postDelayed(
+                () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+            return;
+        }
 
         ui = new Ui(this);
         ui.statusBar(this);
-        envName = name == null ? "环境" : name;
+        envName = (name == null || name.trim().isEmpty()) ? "环境" : name;
         envAccount = it.getStringExtra("account");
         if (envAccount == null) envAccount = "";
         envAccount = envAccount.trim();
@@ -195,6 +217,24 @@ public class BrowserActivity extends Activity {
                 progress.setVisibility(View.VISIBLE);
                 progress.setIndeterminate(true);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
+            }
+            // 渲染进程崩溃（内存不足/页面太重最常见）：默认行为是整进程被杀=闪退。
+            // 这里接住，保存当前网址后重建本环境页面恢复，不退回桌面。
+            @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
+                CrashLog.record(BrowserActivity.this,
+                    "WebView 渲染进程崩溃 didCrash=" + (d != null && d.didCrash()), null);
+                if (isFinishing() || isDestroyed()) return true;
+                if (++renderCrashes > 3) {
+                    toast("页面反复崩溃，已退出本环境；可回管理台看「说明」里的崩溃日志");
+                    finish();
+                    return true;
+                }
+                String cur = null;
+                try { cur = v.getUrl(); } catch (Exception ignored) {}
+                if (cur != null && !cur.isEmpty()) getIntent().putExtra("url", cur);
+                toast("页面崩溃，正在恢复…");
+                recreate();
+                return true;
             }
             @Override public void onPageFinished(WebView v, String url) {
                 progress.setVisibility(View.GONE);
@@ -391,7 +431,11 @@ public class BrowserActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 need.add(Manifest.permission.RECORD_AUDIO);
         }
-        if (need.isEmpty()) { req.grant(req.getResources()); return; }
+        if (need.isEmpty()) {
+            try { req.grant(req.getResources()); }
+            catch (Exception e) { CrashLog.record(this, "PermissionRequest.grant 失败", e); }
+            return;
+        }
         pendingPerm = req;
         requestPermissions(need.toArray(new String[0]), 1002);
     }
@@ -400,9 +444,11 @@ public class BrowserActivity extends Activity {
         if (code != 1002 || pendingPerm == null) return;
         boolean ok = grants.length > 0;
         for (int g : grants) if (g != PackageManager.PERMISSION_GRANTED) ok = false;
-        if (ok) pendingPerm.grant(pendingPerm.getResources());
-        else {
-            pendingPerm.deny();
+        try {
+            if (ok) pendingPerm.grant(pendingPerm.getResources());
+            else pendingPerm.deny();
+        } catch (Exception e) { CrashLog.record(this, "权限回调 grant/deny 失败", e); }
+        if (!ok) {
             toast("摄像头/麦克风权限被拒，通话用不了；可在系统设置里给本应用开权限");
         }
         pendingPerm = null;
@@ -495,8 +541,10 @@ public class BrowserActivity extends Activity {
                 catch (Exception e) {}
             }
             captureUri = null;
-            fileCallback.onReceiveValue(uris);
+            ValueCallback<Uri[]> cb = fileCallback;
             fileCallback = null;
+            try { cb.onReceiveValue(uris); }
+            catch (Exception e) { CrashLog.record(this, "文件选择回调失败", e); }
         }
     }
     void switchEnv() {
@@ -517,7 +565,7 @@ public class BrowserActivity extends Activity {
         holder[0] = dlg;
         ui.showTop(this, dlg);
     }
-    void toast(String m) { Toast.makeText(this, m, Toast.LENGTH_SHORT).show(); }
+    void toast(String m) { Toast.makeText(getApplicationContext(), m, Toast.LENGTH_SHORT).show(); }
 
     /** 当前节点在节点库里的名字；直连/手填代理/库外节点给对应说法。 */
     String currentNodeLabel() {
@@ -614,6 +662,11 @@ public class BrowserActivity extends Activity {
                     }
                     if (gen != proxyGen) return;
                     startSingbox(link);
+                    if (gen != proxyGen) { // 启动期间又切了节点，刚起的这个作废
+                        Process p = singbox; singbox = null;
+                        if (p != null) p.destroy();
+                        return;
+                    }
                     // 等本地端口起来
                     boolean up = false;
                     for (int i = 0; i < 40; i++) {
@@ -692,6 +745,7 @@ public class BrowserActivity extends Activity {
                 saveLastIp(r.ip);
                 String warn = sharedWarning(r.ip);
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || status == null) return;
                     status.setText(status.getText() + " · 出口 " + r.ip);
                     if (warn != null) toast(warn);
                 });
@@ -765,6 +819,7 @@ public class BrowserActivity extends Activity {
         }).start();
     }
     void infoDialog(String title, String msg) {
+        if (isFinishing() || isDestroyed()) return; // 异步结果回来时页面已关，弹窗会 BadToken 闪退
         TextView tv = ui.tv(this, msg, 14, ui.text);
         tv.setLineSpacing(0, 1.45f);
         ui.pad(tv, this, 20, 14, 20, 18);
@@ -812,8 +867,31 @@ public class BrowserActivity extends Activity {
         return super.onKeyDown(code, e);
     }
     @Override protected void onDestroy() {
-        if (singbox != null) singbox.destroy();
-        if (web != null) { web.destroy(); }
+        proxyGen++; // 作废在跑的启动线程
+        if (fileCallback != null) {
+            try { fileCallback.onReceiveValue(null); } catch (Exception ignored) {}
+            fileCallback = null;
+        }
+        if (pendingPerm != null) {
+            try { pendingPerm.deny(); } catch (Exception ignored) {}
+            pendingPerm = null;
+        }
+        if (singbox != null) { singbox.destroy(); singbox = null; }
+        if (web != null) {
+            try {
+                web.stopLoading();
+                ViewGroup parent = (ViewGroup) web.getParent();
+                if (parent != null) parent.removeView(web);
+                web.removeAllViews();
+                web.destroy();
+            } catch (Exception e) { CrashLog.record(this, "WebView destroy 异常", e); }
+            web = null;
+        }
+        boolean finishing = isFinishing();
         super.onDestroy();
+        // 环境进程用完即退：释放 WebView/sing-box 内存，也避免下次进环境时
+        // 进程被缓存复用导致数据目录后缀冲突。重建（recreate/配置变化）不杀。
+        if (finishing && !isChangingConfigurations())
+            android.os.Process.killProcess(android.os.Process.myPid());
     }
 }
