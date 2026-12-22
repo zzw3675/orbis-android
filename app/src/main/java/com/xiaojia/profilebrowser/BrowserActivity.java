@@ -34,6 +34,27 @@ public class BrowserActivity extends Activity {
     int proxyGen; // 切换节点时递增，旧的启动线程结果作废
     static String suffixEnvId; // 本进程已绑定的数据目录环境（setDataDirectorySuffix 每进程只能调一次）
     static int renderCrashes; // 本进程渲染崩溃次数，防恢复死循环
+    static int activityGen; // 本进程 Activity 代次：延迟杀进程前核对，防误杀快速重进的新会话
+    int myGen;
+    final android.os.Handler flushHandler =
+        new android.os.Handler(android.os.Looper.getMainLooper());
+    // SPA 登录常在页面加载完之后才写 Cookie/localStorage，延迟再落一次盘
+    final Runnable delayedFlush = this::flushLoginState;
+    // 前台定期落盘：防系统回收/闪退时丢刚登录的登录态
+    final Runnable periodicFlush = new Runnable() {
+        @Override public void run() {
+            flushLoginState();
+            flushHandler.postDelayed(this, 10000);
+        }
+    };
+
+    /** 登录态强制落盘。CookieManager.flush() 同步阻塞到写完为止；
+        旧版全程没 flush，刚登录就切环境/回管理台，onDestroy 立刻
+        killProcess，未落盘的 Cookie 就被冲掉，回来要重登。 */
+    void flushLoginState() {
+        try { CookieManager.getInstance().flush(); }
+        catch (Exception e) { CrashLog.record(this, "Cookie flush 失败", e); }
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -55,7 +76,19 @@ public class BrowserActivity extends Activity {
         if (suffixEnvId == null) {
             try { WebView.setDataDirectorySuffix("env_" + envId); suffixEnvId = envId; }
             catch (IllegalStateException e) {
+                // 数据目录已被别的后缀占用还硬进 = 登录态串号。冷启动重试一次；
+                // 已重试过还冲突才放行，避免重启死循环。
                 CrashLog.record(this, "setDataDirectorySuffix 冲突", e);
+                if (!it.getBooleanExtra("suffixRetry", false)) {
+                    Intent again = new Intent(getIntent());
+                    again.putExtra("suffixRetry", true);
+                    again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(again);
+                    finish();
+                    new android.os.Handler(getMainLooper()).postDelayed(
+                        () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+                    return;
+                }
                 suffixEnvId = envId;
             }
         } else if (!suffixEnvId.equals(envId)) {
@@ -69,6 +102,7 @@ public class BrowserActivity extends Activity {
             return;
         }
 
+        myGen = ++activityGen;
         ui = new Ui(this);
         ui.statusBar(this);
         envName = (name == null || name.trim().isEmpty()) ? "环境" : name;
@@ -240,6 +274,10 @@ public class BrowserActivity extends Activity {
                 progress.setVisibility(View.GONE);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
                 if (fingerprint) v.evaluateJavascript(Fingerprint.script(seed), null);
+                // 登录跳转完成即落盘；SPA 随后写 token 再延迟落一次
+                flushLoginState();
+                flushHandler.removeCallbacks(delayedFlush);
+                flushHandler.postDelayed(delayedFlush, 1500);
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -407,6 +445,7 @@ public class BrowserActivity extends Activity {
         it.putExtra("node", e.node); it.putExtra("proxy", e.proxy);
         it.putExtra("url", e.url); it.putExtra("fingerprint", e.fingerprint);
         it.putExtra("seed", e.seed); it.putExtra("slot", slot);
+        flushLoginState(); // 切环境前先落盘，同槽位复用会杀本进程
         startActivity(it); finish();
     }
     void setStatus(String text, int dotColor) {
@@ -639,6 +678,7 @@ public class BrowserActivity extends Activity {
             for (Store.Env e : envs) if (e.id.equals(envId)) { e.node = nxt; e.proxy = ""; }
             Store.save(this, envs);
         } catch (Exception ignored) {}
+        flushLoginState(); // 切 IP 重载前先落盘
         proxyGen++; // 作废可能在跑的旧启动线程
         if (singbox != null) { singbox.destroy(); singbox = null; }
         String curUrl = web.getUrl();
@@ -866,7 +906,28 @@ public class BrowserActivity extends Activity {
         if (code == KeyEvent.KEYCODE_BACK && immersive) { toggleFullscreen(false); return true; }
         return super.onKeyDown(code, e);
     }
+    /** 所有退出路径（返回管理台/更多菜单/系统返回键/切环境）统一先落盘。 */
+    @Override public void finish() {
+        flushLoginState();
+        super.finish();
+    }
+    @Override protected void onPause() {
+        // 切后台/切出去：系统可能回收进程，先落盘再暂停 WebView
+        flushLoginState();
+        flushHandler.removeCallbacks(periodicFlush);
+        if (web != null) { try { web.onPause(); } catch (Exception ignored) {} }
+        super.onPause();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        if (web != null) { try { web.onResume(); } catch (Exception ignored) {} }
+        flushHandler.removeCallbacks(periodicFlush);
+        flushHandler.postDelayed(periodicFlush, 10000);
+    }
     @Override protected void onDestroy() {
+        flushLoginState();
+        flushHandler.removeCallbacks(delayedFlush);
+        flushHandler.removeCallbacks(periodicFlush);
         proxyGen++; // 作废在跑的启动线程
         if (fileCallback != null) {
             try { fileCallback.onReceiveValue(null); } catch (Exception ignored) {}
@@ -887,11 +948,20 @@ public class BrowserActivity extends Activity {
             } catch (Exception e) { CrashLog.record(this, "WebView destroy 异常", e); }
             web = null;
         }
+        flushLoginState(); // WebView destroy 后再落一次
         boolean finishing = isFinishing();
         super.onDestroy();
         // 环境进程用完即退：释放 WebView/sing-box 内存，也避免下次进环境时
         // 进程被缓存复用导致数据目录后缀冲突。重建（recreate/配置变化）不杀。
-        if (finishing && !isChangingConfigurations())
-            android.os.Process.killProcess(android.os.Process.myPid());
+        // 延迟 1.2 秒再杀：给 localStorage/DOM storage 的异步写留落盘时间
+        // （Cookie 已同步 flush，localStorage 没有同步落盘接口）；
+        // 代次核对：期间快速重进同一环境（新 Activity 已建）就不杀。
+        if (finishing && !isChangingConfigurations()) {
+            final int gen = myGen;
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                if (activityGen == gen)
+                    android.os.Process.killProcess(android.os.Process.myPid());
+            }, 1200);
+        }
     }
 }

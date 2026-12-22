@@ -149,6 +149,7 @@ public class MainActivity extends Activity {
         nav.addView(navItem("＋", "新建", false, v -> edit(null)));
         nav.addView(navItem("⬡", "节点库", false, v -> nodeLibraryDialog()));
         nav.addView(navItem("◎", "IP风险", false, v -> ipRiskDialog()));
+        nav.addView(navItem("☁", "同步", false, v -> SyncDialog.show(this, ui, () -> { envs = Store.load(this); render(); })));
         nav.addView(navItem("ⓘ", "说明", false, v -> about()));
         // 顶部分割线
         View divider = new View(this); navDivider = divider;
@@ -162,6 +163,10 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(frame);
         render();
+    }
+    @Override protected void onActivityResult(int req, int result, android.content.Intent data) {
+        super.onActivityResult(req, result, data);
+        SyncDialog.onResult(this, req, result, data);
     }
     View navItem(String icon, String label, boolean on, View.OnClickListener l) {
         LinearLayout item = new LinearLayout(this);
@@ -250,7 +255,7 @@ public class MainActivity extends Activity {
         ui.pad(msg, this, 20, 14, 20, 18);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
-            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.6", msg,
+            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.7", msg,
                 ui.headerBtn(this, "崩溃日志", 0, v -> { holder[0].dismiss(); crashLogDialog(); }),
                 ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
             .create();
@@ -869,7 +874,13 @@ public class MainActivity extends Activity {
             if (isNew) {
                 e.id = UUID.randomUUID().toString().substring(0, 8);
                 e.seed = (long) (Math.random() * 100000) + 1;
-                e.slot = envs.size() % 8;
+                // 槽位取占用最少的：删过环境后 size%8 会和现存环境撞槽，
+                // 空槽却闲着；撞槽的两个环境不能同时开、切换要杀进程冷启。
+                int[] slotUse = new int[8];
+                for (Store.Env x : envs) slotUse[Math.abs(x.slot) % 8]++;
+                int best = 0;
+                for (int i = 1; i < 8; i++) if (slotUse[i] < slotUse[best]) best = i;
+                e.slot = best;
                 envs.add(e);
             }
             Store.save(this, envs); render();
