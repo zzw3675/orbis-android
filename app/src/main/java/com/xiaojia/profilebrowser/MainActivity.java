@@ -257,14 +257,14 @@ public class MainActivity extends Activity {
             platChips.addView(c);
         }
     }
-    /** 同平台共用同一出口 IP 的其他环境（IP 风险警示按同平台判定为主）。 */
+    /** 同类账号（同平台/同类别）共用同一出口 IP 的其他环境；跨类别共用不提醒、不标红。 */
     List<Store.Env> sharedSamePlatform(Store.Env e) {
         List<Store.Env> out = new ArrayList<>();
         if (e.lastIp == null || e.lastIp.trim().isEmpty()) return out;
-        String plat = BrowserActivity.platformOf(e);
+        String cat = BrowserActivity.categoryOf(e);
         for (Store.Env x : envs)
             if (!x.id.equals(e.id) && e.lastIp.trim().equals(x.lastIp == null ? "" : x.lastIp.trim())
-                    && plat.equals(BrowserActivity.platformOf(x))) out.add(x);
+                    && cat.equals(BrowserActivity.categoryOf(x))) out.add(x);
         return out;
     }
     void render() {
@@ -868,7 +868,31 @@ public class MainActivity extends Activity {
             return o.optString("type") + " " + o.optString("server") + ":" + o.optInt("server_port");
         } catch (Exception e) { return "节点"; }
     }
-    /** 节点库：所有环境共用，批量导入、增删、改名；每环境从库里选。 */
+    /** 把一批节点链接导入节点库（去重+解析校验），返回 {新增, 重复跳过, 解析失败}。 */
+    int[] importToLib(List<String> links, List<Store.LibNode> lib) {
+        int added = 0, dup = 0, bad = 0;
+        for (String raw : links) {
+            String link = raw == null ? "" : raw.trim();
+            if (link.isEmpty()) continue;
+            boolean exists = false;
+            for (Store.LibNode n : lib) if (n.link.equals(link)) exists = true;
+            if (exists) { dup++; continue; }
+            try { NodeParser.parse(link); }
+            catch (Exception ex) { bad++; continue; }
+            Store.LibNode n = new Store.LibNode();
+            n.id = UUID.randomUUID().toString().substring(0, 8);
+            n.link = link; n.name = libNodeName(link);
+            lib.add(n); added++;
+        }
+        if (added > 0) Store.saveLib(this, lib);
+        return new int[]{added, dup, bad};
+    }
+    String importResultText(int[] r) {
+        return "导入 " + r[0] + " 个"
+            + (r[1] > 0 ? "，重复跳过 " + r[1] : "")
+            + (r[2] > 0 ? "，不支持/解析失败 " + r[2] : "");
+    }
+    /** 节点库：所有环境共用，批量导入、订阅导入、增删、改名；每环境从库里选。 */
     void nodeLibraryDialog() {
         List<Store.LibNode> lib = Store.loadLib(this);
         LinearLayout form = new LinearLayout(this);
@@ -877,7 +901,8 @@ public class MainActivity extends Activity {
         ui.pad(form, this, 20, 4, 20, 10);
         TextView tip = ui.tv(this,
             "所有环境共用这个节点库。批量粘贴多条链接导入（每行一条，"
-            + "整段文本也能自动抽），编辑环境时从下拉里选当前节点，随时可切换。",
+            + "整段文本也能自动抽），或填订阅地址拉取导入（地址不保存）。"
+            + "编辑环境时从下拉里选当前节点，随时可切换。",
             12.5f, ui.sub);
         tip.setLineSpacing(0, 1.35f);
         form.addView(tip);
@@ -976,29 +1001,56 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         iLp.topMargin = ui.dp(this, 10); importBtn.setLayoutParams(iLp);
         importBtn.setOnClickListener(v -> {
-            String raw = importBox.getText().toString();
-            Matcher m = Pattern.compile(
-                "(vless|vmess|trojan|hysteria2|hy2|ss)://[^\\s\"'<>]+",
-                Pattern.CASE_INSENSITIVE).matcher(raw);
-            int added = 0, dup = 0, bad = 0;
-            while (m.find()) {
-                String link = m.group();
-                boolean exists = false;
-                for (Store.LibNode n : lib) if (n.link.equals(link)) exists = true;
-                if (exists) { dup++; continue; }
-                try { NodeParser.parse(link); }
-                catch (Exception ex) { bad++; continue; }
-                Store.LibNode n = new Store.LibNode();
-                n.id = UUID.randomUUID().toString().substring(0, 8);
-                n.link = link; n.name = libNodeName(link);
-                lib.add(n); added++;
-            }
-            if (added > 0) { Store.saveLib(this, lib); renderRows[0].run(); importBox.setText(""); }
-            toast(added == 0 && dup == 0 && bad == 0 ? "没识别到节点链接"
-                : "导入 " + added + " 个" + (dup > 0 ? "，重复跳过 " + dup : "")
-                + (bad > 0 ? "，解析失败 " + bad : ""));
+            List<String> links = SubscriptionImporter.extractLinks(importBox.getText().toString());
+            if (links.isEmpty()) { toast("没识别到节点链接"); return; }
+            int[] r = importToLib(links, lib);
+            if (r[0] > 0) { renderRows[0].run(); importBox.setText(""); }
+            toast(importResultText(r));
         });
         form.addView(importBtn);
+        // 订阅导入：填地址拉取一次导入，地址不保存、不自动更新（与电脑版一致）
+        EditText subBox = field(form, "订阅导入（地址不保存，导入一次即完）", "",
+            "https://…/sub?token=…");
+        subBox.setSingleLine(true);
+        subBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        TextView subBtn = ui.bold(this, "拉取订阅并导入节点库", 14, ui.accent);
+        subBtn.setGravity(Gravity.CENTER);
+        subBtn.setBackground(ui.ripple(ui.accentSoft, 14, this));
+        ui.pad(subBtn, this, 12, 12, 12, 12);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = ui.dp(this, 10); subBtn.setLayoutParams(sLp);
+        subBtn.setOnClickListener(v -> {
+            String url = subBox.getText().toString().trim();
+            if (url.isEmpty()) { toast("先填订阅地址"); return; }
+            subBtn.setEnabled(false);
+            subBtn.setText("正在拉取订阅…");
+            new Thread(() -> {
+                try {
+                    String content = SubscriptionImporter.fetch(url);
+                    List<String> links = SubscriptionImporter.extractLinks(content);
+                    runOnUiThread(() -> {
+                        subBtn.setEnabled(true);
+                        subBtn.setText("拉取订阅并导入节点库");
+                        if (links.isEmpty()) {
+                            toast("订阅里没解析到节点链接（格式可能不支持）");
+                            return;
+                        }
+                        int[] r = importToLib(links, lib);
+                        if (r[0] > 0) renderRows[0].run();
+                        subBox.setText("");
+                        toast("订阅" + importResultText(r));
+                    });
+                } catch (Exception ex) {
+                    runOnUiThread(() -> {
+                        subBtn.setEnabled(true);
+                        subBtn.setText("拉取订阅并导入节点库");
+                        toast(ex.getMessage() == null ? "订阅拉取失败" : ex.getMessage());
+                    });
+                }
+            }).start();
+        });
+        form.addView(subBtn);
         String clip = clipboardNode();
         if (!clip.isEmpty()) {
             TextView paste = ui.bold(this, "⧉  填入剪贴板里的节点链接", 13, ui.accent);
@@ -1079,8 +1131,12 @@ public class MainActivity extends Activity {
         for (Map.Entry<String, List<Store.Env>> en : byPlat.entrySet()) {
             List<Store.Env> group = en.getValue();
             if (group.isEmpty()) continue;
-            // 该平台内按 IP 分组找共用
-            Map<String, List<Store.Env>> byIp = IpRisk.byCurrentIp(group);
+            // 只在同类账号内按 IP 分组找共用（自定义按域名再分，跨类别共用不标红）
+            Map<String, List<Store.Env>> byIp = new LinkedHashMap<>();
+            for (Store.Env e : group)
+                if (e.lastIp != null && !e.lastIp.trim().isEmpty())
+                    byIp.computeIfAbsent(BrowserActivity.categoryOf(e) + "|" + e.lastIp.trim(),
+                        k -> new ArrayList<>()).add(e);
             int sharedGroups = 0;
             for (List<Store.Env> g : byIp.values()) if (g.size() > 1) sharedGroups++;
             if (sharedGroups > 0) anyShared = true;
@@ -1110,7 +1166,7 @@ public class MainActivity extends Activity {
                     if (!e.account.isEmpty()) names.append("（").append(e.account).append("）");
                 }
                 TextView warn = ui.tv(this,
-                    "⚠ 共用 IP " + ipEn.getKey() + "：" + names
+                    "⚠ 共用 IP " + g.get(0).lastIp.trim() + "：" + names
                     + (since > 0 ? "\n共用已持续 " + IpRisk.fmtDuration(now - since)
                         + "（自 " + IpRisk.fmtTime(since) + "）" : "")
                     + (sameAccount ? "\n⚠ 其中有同一账号在多个环境共用此 IP，风险最高" : ""),

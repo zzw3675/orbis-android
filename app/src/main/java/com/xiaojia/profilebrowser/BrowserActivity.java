@@ -698,24 +698,28 @@ public class BrowserActivity extends Activity {
             } catch (Exception ignored) { /* 自动检测失败静默，手动验IP可看原因 */ }
         }).start();
     }
-    /** 与同平台其他环境共用同一出口 IP 时的警示文案；没有返回 null。 */
+    /** 只提醒同类账号（同平台/同类别）共用出口 IP；跨类别共用不提醒，返回 null。 */
     String sharedWarning(String ip) {
         java.util.List<Store.Env> envs = Store.load(this);
         Store.Env me = null;
         for (Store.Env e : envs) if (e.id.equals(envId)) me = e;
-        String myPlatform = me == null ? "" : platformOf(me);
-        java.util.List<String> samePlatform = new java.util.ArrayList<>();
-        java.util.List<String> others = new java.util.ArrayList<>();
+        String myCategory = me == null ? "" : categoryOf(me);
+        java.util.List<String> sameCategory = new java.util.ArrayList<>();
         for (Store.Env e : envs) {
             if (e.id.equals(envId) || e.lastIp == null || !ip.equals(e.lastIp.trim())) continue;
-            if (platformOf(e).equals(myPlatform)) samePlatform.add(e.name);
-            else others.add(e.name);
+            if (categoryOf(e).equals(myCategory)) sameCategory.add(e.name);
         }
-        if (!samePlatform.isEmpty())
-            return "⚠ 与同平台环境共用出口 IP：" + String.join("、", samePlatform);
-        if (!others.isEmpty())
-            return "提示：与 " + String.join("、", others) + " 共用出口 IP（不同平台）";
+        if (!sameCategory.isEmpty())
+            return "⚠ 与同平台环境共用出口 IP：" + String.join("、", sameCategory);
         return null;
+    }
+    /** 账号类别：已知平台按平台名；自定义站点按域名分开，不同站点不算同类。 */
+    static String categoryOf(Store.Env e) {
+        String plat = platformOf(e);
+        if (!"自定义".equals(plat)) return plat;
+        String host = "";
+        try { host = new java.net.URI(e.url).getHost(); } catch (Exception ignored) {}
+        return "自定义:" + (host == null ? "" : host.toLowerCase(java.util.Locale.ROOT));
     }
     static String platformOf(Store.Env e) {
         String host = "";
