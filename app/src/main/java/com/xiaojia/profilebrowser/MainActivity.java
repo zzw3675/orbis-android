@@ -38,6 +38,9 @@ public class MainActivity extends Activity {
         ui = new Ui(this);
         ui.statusBar(this);
         envs = Store.load(this);
+        java.util.Set<String> keptIds = new java.util.HashSet<>();
+        for (KeepAlive.Entry ke : KeepAlive.entries(this)) keptIds.add(ke.id);
+        if (Store.normalizeSlots(envs, keptIds)) Store.save(this, envs);
         pendingResumeEnvId = resumeEnvForLauncher(getIntent());
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -255,7 +258,7 @@ public class MainActivity extends Activity {
                 + "切到别的账号或回管理台，老环境默认保活 3 个、30 分钟，"
                 + "切回来页面原样恢复不刷新；时长和个数在「保活设置」里调，"
                 + "内存紧张时自动回收最旧的。\n\n"
-                + "同时最多开 8 个环境。指纹微扰默认关。常规 WebView 隔离，不碰底层。\n\n"
+                + "同时最多开 32 个环境。指纹微扰默认关。常规 WebView 隔离，不碰底层。\n\n"
                 + "闪退过的话，点下面「崩溃日志」能看最近崩溃原因（已脱敏，不含节点/订阅/密码），"
                 + "复制发给小葭就能定位。", 14, ui.text);
         msg.setLineSpacing(0, 1.45f);
@@ -303,7 +306,7 @@ public class MainActivity extends Activity {
             }
             form.addView(minRow);
             form.addView(keepAliveLabel("最多保活环境数（含当前打开的）"));
-            int[] counts = {1, 2, 3, 4, 6, 8};
+            int[] counts = {1, 2, 3, 4, 6, 8, 12, 16, 32};
             LinearLayout cntRow = chipRow();
             for (int n : counts) {
                 cntRow.addView(settingChip(n + " 个", st.count == n, v -> {
@@ -1000,10 +1003,10 @@ public class MainActivity extends Activity {
                 e.seed = (long) (Math.random() * 100000) + 1;
                 // 槽位取占用最少的：删过环境后 size%8 会和现存环境撞槽，
                 // 空槽却闲着；撞槽的两个环境不能同时开、切换要杀进程冷启。
-                int[] slotUse = new int[8];
-                for (Store.Env x : envs) slotUse[Math.abs(x.slot) % 8]++;
+                int[] slotUse = new int[Store.SLOT_COUNT];
+                for (Store.Env x : envs) slotUse[Math.abs(x.slot) % Store.SLOT_COUNT]++;
                 int best = 0;
-                for (int i = 1; i < 8; i++) if (slotUse[i] < slotUse[best]) best = i;
+                for (int i = 1; i < Store.SLOT_COUNT; i++) if (slotUse[i] < slotUse[best]) best = i;
                 e.slot = best;
                 envs.add(e);
             }

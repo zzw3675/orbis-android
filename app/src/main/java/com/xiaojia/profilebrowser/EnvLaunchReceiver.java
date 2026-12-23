@@ -35,7 +35,7 @@ public class EnvLaunchReceiver extends BroadcastReceiver {
             } finally {
                 pr.finish();
             }
-        }, 700);
+        }, 5500);
     }
     /** 环境进程内调用：把目标环境交给主进程延迟打开，自己随后退出。 */
     static void launchLater(Context c, Intent envIntent) {

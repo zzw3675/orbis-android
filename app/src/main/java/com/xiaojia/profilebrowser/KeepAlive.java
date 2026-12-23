@@ -69,7 +69,7 @@ public class KeepAlive {
             if (!t.isEmpty()) {
                 JSONObject o = new JSONObject(t);
                 s.minutes = o.optInt("minutes", s.minutes);
-                s.count = Math.max(1, Math.min(8, o.optInt("count", s.count)));
+                s.count = Math.max(1, Math.min(Store.SLOT_COUNT, o.optInt("count", s.count)));
             }
         } catch (Exception ignored) {}
         return s;
@@ -78,7 +78,7 @@ public class KeepAlive {
         locked(c, () -> {
             JSONObject o = new JSONObject();
             o.put("minutes", s.minutes);
-            o.put("count", Math.max(1, Math.min(8, s.count)));
+            o.put("count", Math.max(1, Math.min(Store.SLOT_COUNT, s.count)));
             Store.writeAtomic(settingsFile(c), o.toString());
             return null;
         });
@@ -231,7 +231,7 @@ public class KeepAlive {
         已保活的实例用 REORDER_TO_FRONT 拉回前台走 onNewIntent，
         页面不重载；没保活的冷启动新建。 */
     public static Intent envIntent(Context c, Store.Env e) {
-        int slot = Math.abs(e.slot) % 8;
+        int slot = Math.abs(e.slot) % Store.SLOT_COUNT;
         Class<?> cls;
         try { cls = Class.forName("com.xiaojia.profilebrowser.Env" + slot + "Activity"); }
         catch (Exception ex) { cls = BrowserActivity.class; }

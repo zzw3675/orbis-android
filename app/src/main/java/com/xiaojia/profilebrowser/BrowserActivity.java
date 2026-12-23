@@ -89,6 +89,13 @@ public class BrowserActivity extends Activity {
         try { CookieManager.getInstance().flush(); }
         catch (Exception e) { CrashLog.record(this, "Cookie flush 失败", e); }
     }
+    /** 离开本环境前：先让 WebView 进入暂停（触发 DOM storage 提交），
+        再同步 flush Cookie。只 flush Cookie 不够，Hark 等 SPA 的登录
+        token 常在 localStorage/IndexedDB，异步写没落盘就杀进程必掉登录。 */
+    void prepareLeave() {
+        try { if (web != null) web.onPause(); } catch (Exception ignored) {}
+        flushLoginState();
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -526,24 +533,26 @@ public class BrowserActivity extends Activity {
         切回来直接恢复不刷新；保活关了才按旧行为切走即关。
         同槽位的目标环境会走 onNewIntent 顶掉本环境（槽位进程只能绑一个）。 */
     void openOther(Store.Env e) {
-        flushLoginState(); // 切环境前先落盘
+        prepareLeave(); // 切环境前先落盘
         startActivity(KeepAlive.envIntent(this, e));
         if (!KeepAlive.enabled(this)) finish();
     }
     /** 回管理台：本环境保活留着，下次点进来页面原样恢复。 */
     void goManagement() {
         KeepAlive.markMain(this); // 明确回管理台：图标回来停管理台，不硬拉回环境
-        flushLoginState();
+        prepareLeave();
         startActivity(KeepAlive.mainIntent(this));
         if (!KeepAlive.enabled(this)) finish();
     }
     /** 同槽位换环境/数据目录冲突：旧进程必须先死，交给主进程中转延迟打开。 */
     void relaunchViaTrampoline(Intent target) {
-        flushLoginState();
+        prepareLeave();
         EnvLaunchReceiver.launchLater(this, target);
         finish();
+        // 给 localStorage/IndexedDB 异步提交留足时间；旧版 300ms 就杀，
+        // 刚登录一切换 token 还没落盘，回来必掉登录。
         new android.os.Handler(getMainLooper()).postDelayed(
-            () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+            () -> android.os.Process.killProcess(android.os.Process.myPid()), 5000);
     }
     void registerEvictReceiver() {
         if (evictReceiver != null) return;
@@ -1477,7 +1486,7 @@ public class BrowserActivity extends Activity {
     }
     /** 所有退出路径（返回管理台/更多菜单/系统返回键/切环境）统一先落盘。 */
     @Override public void finish() {
-        flushLoginState();
+        prepareLeave();
         super.finish();
     }
     @Override protected void onPause() {
@@ -1578,7 +1587,7 @@ public class BrowserActivity extends Activity {
         super.onDestroy();
         // 环境进程用完即退：释放 WebView/sing-box 内存，也避免下次进环境时
         // 进程被缓存复用导致数据目录后缀冲突。重建（recreate/配置变化）不杀。
-        // 延迟 1.2 秒再杀：给 localStorage/DOM storage 的异步写留落盘时间
+        // 延迟 15 秒再杀：给 localStorage/DOM storage 的异步写留落盘时间
         // （Cookie 已同步 flush，localStorage 没有同步落盘接口）；
         // 代次核对：期间快速重进同一环境（新 Activity 已建）就不杀。
         if (finishing && !isChangingConfigurations()) {
@@ -1586,7 +1595,7 @@ public class BrowserActivity extends Activity {
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                 if (activityGen == gen)
                     android.os.Process.killProcess(android.os.Process.myPid());
-            }, 1200);
+            }, 15000);
         }
     }
 }
