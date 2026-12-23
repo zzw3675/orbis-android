@@ -504,7 +504,9 @@ public class BrowserActivity extends Activity {
                     try { startActivity(new Intent(
                         android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)); }
                     catch (Exception e) { toast("打不开系统下载记录，文件在相册或 Download/Ova 里"); }
-                } else if ("关闭本环境（释放保活）".equals(item)) finish();
+                } else if ("关闭本环境（释放保活）".equals(item)) {
+                    KeepAlive.markMain(this); finish();
+                }
                 else goManagement();
             }).create();
         holder[0] = dlg;
@@ -530,6 +532,7 @@ public class BrowserActivity extends Activity {
     }
     /** 回管理台：本环境保活留着，下次点进来页面原样恢复。 */
     void goManagement() {
+        KeepAlive.markMain(this); // 明确回管理台：图标回来停管理台，不硬拉回环境
         flushLoginState();
         startActivity(KeepAlive.mainIntent(this));
         if (!KeepAlive.enabled(this)) finish();
@@ -1519,6 +1522,15 @@ public class BrowserActivity extends Activity {
         resumed = true;
         flushHandler.removeCallbacks(keepAliveExpiry);
         KeepAlive.registerForeground(this, envId, slot);
+        KeepAlive.markEnv(this, envId); // 切出软件后点图标回来恢复本环境
+        try { // 最近任务卡片显示环境名，不是一堆分不清的 Ova
+            if (android.os.Build.VERSION.SDK_INT >= 28)
+                setTaskDescription(new android.app.ActivityManager.TaskDescription(
+                    envName, R.mipmap.ic_launcher, 0xFF0D4A3C));
+            else
+                setTaskDescription(new android.app.ActivityManager.TaskDescription(
+                    envName, null, 0xFF0D4A3C));
+        } catch (Exception ignored) {}
         KeepAlive.enforce(this, envId); // 超量/到期的后台保活回收最旧的
         // 必须与 onPause 的 web.onPause() 成对恢复，否则页面 JS 定时器
         // 一直停着，SPA 会永远停在「正在连接」。

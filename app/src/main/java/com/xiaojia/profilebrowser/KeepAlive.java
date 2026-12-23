@@ -28,6 +28,7 @@ public class KeepAlive {
     private static final Object LOCK = new Object();
 
     static File settingsFile(Context c) { return new File(c.getFilesDir(), "keepalive.json"); }
+    static File lastSurfaceFile(Context c) { return new File(c.getFilesDir(), "last_surface.json"); }
     static File stateFile(Context c) { return new File(c.getFilesDir(), "keepalive_state.json"); }
 
     /** 跨进程文件锁：同进程先 synchronized，再拿文件锁串行化各环境进程。 */
@@ -243,6 +244,38 @@ public class KeepAlive {
         it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
             | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
         return it;
+    }
+    /** 最后活跃界面：切出软件（Home/切应用）后点图标回来，应恢复最后
+        所在的环境，而不是落到管理台主菜单。环境任务与管理台是两个任务，
+        图标只直达管理台，所以靠这个记录在管理台启动时转发回去。
+        用户明确回管理台（返回键/菜单）时记 main，图标回来就停管理台，
+        不会被硬拉回环境。 */
+    public static class LastSurface {
+        public String surface = "main"; public String envId = ""; public long ts;
+    }
+    private static void markSurface(Context c, String surface, String envId) {
+        locked(c, () -> {
+            JSONObject o = new JSONObject();
+            o.put("surface", surface); o.put("envId", envId == null ? "" : envId);
+            o.put("ts", System.currentTimeMillis());
+            Store.writeAtomic(lastSurfaceFile(c), o.toString());
+            return null;
+        });
+    }
+    public static void markEnv(Context c, String envId) { markSurface(c, "env", envId); }
+    public static void markMain(Context c) { markSurface(c, "main", ""); }
+    public static LastSurface lastSurface(Context c) {
+        LastSurface r = new LastSurface();
+        try {
+            String t = read(lastSurfaceFile(c));
+            if (!t.isEmpty()) {
+                JSONObject o = new JSONObject(t);
+                r.surface = o.optString("surface", "main");
+                r.envId = o.optString("envId", "");
+                r.ts = o.optLong("ts", 0);
+            }
+        } catch (Exception ignored) {}
+        return r;
     }
     public static Intent mainIntent(Context c) {
         Intent it = new Intent(c, MainActivity.class);

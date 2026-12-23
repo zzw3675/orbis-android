@@ -17,6 +17,7 @@ public class MainActivity extends Activity {
     List<IpRisk.Seg> ipSegs = new ArrayList<>();
     EditText search; TextView clearSearch, countPill;
     View topBar, searchBar, platChipsBar, navBar, navDivider; boolean immersive;
+    String pendingResumeEnvId; // 图标启动时待恢复的最后环境（onResume 里转发）
 
     // 平台预设（参照电脑版）：名称 -> 起始网址；自定义手动填
     static final String[][] PLATFORMS = {
@@ -37,6 +38,7 @@ public class MainActivity extends Activity {
         ui = new Ui(this);
         ui.statusBar(this);
         envs = Store.load(this);
+        pendingResumeEnvId = resumeEnvForLauncher(getIntent());
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(ui.bg);
@@ -1471,8 +1473,37 @@ public class MainActivity extends Activity {
         IpRisk.Result r = IpRisk.query(px);
         return new String[]{r.ip, r.region};
     }
+    /** 点图标回来（冷启动 onCreate / 热启动 onNewIntent）时，最后活跃
+        界面是某个环境就恢复那个环境，不落管理台主菜单；明确回过管理台
+        的（last_surface=main）不转发。保活关了、环境已删、超过保活时长
+        且进程已不在的，也不转发。管理台内部打开（回管理台按钮）无
+        ACTION_MAIN，不走这里。 */
+    String resumeEnvForLauncher(Intent it) {
+        if (it == null || !Intent.ACTION_MAIN.equals(it.getAction())) return null;
+        KeepAlive.Settings ks = KeepAlive.loadSettings(this);
+        if (ks.minutes == 0) return null;
+        KeepAlive.LastSurface ls = KeepAlive.lastSurface(this);
+        if (!"env".equals(ls.surface) || ls.envId.isEmpty()) return null;
+        boolean exists = false;
+        for (Store.Env e : Store.load(this)) if (e.id.equals(ls.envId)) exists = true;
+        if (!exists) return null;
+        if (ks.minutes > 0 && System.currentTimeMillis() - ls.ts > ks.minutes * 60000L
+                && !KeepAlive.isKept(this, ls.envId)) return null;
+        return ls.envId;
+    }
+    @Override protected void onNewIntent(Intent it) {
+        super.onNewIntent(it);
+        setIntent(it);
+        pendingResumeEnvId = resumeEnvForLauncher(it);
+    }
     @Override protected void onResume() {
         super.onResume();
+        if (pendingResumeEnvId != null) {
+            String id = pendingResumeEnvId; pendingResumeEnvId = null;
+            for (Store.Env e : Store.load(this))
+                if (e.id.equals(id)) { startActivity(KeepAlive.envIntent(this, e)); return; }
+        }
+        KeepAlive.markMain(this); // 管理台真正在前台：图标回来停这里
         KeepAlive.enforce(this, null); // 到期/超量的后台保活回收
         envs = Store.load(this); // 验IP写回的出口IP等
         if (list != null) render();
