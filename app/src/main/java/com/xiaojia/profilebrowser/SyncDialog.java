@@ -150,6 +150,8 @@ public class SyncDialog {
         return p.toCharArray();
     }
     void killEnvProcesses() {
+        // 保活环境先正常关闭（落盘+注销登记），再杀后台进程保证数据一致
+        try { KeepAlive.evictAll(act); } catch (Exception ignored) {}
         try {
             ActivityManager am = (ActivityManager) act.getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) am.killBackgroundProcesses(act.getPackageName());
@@ -306,6 +308,7 @@ public class SyncDialog {
                     }
                     BackupCrypto.Decrypted d = BackupCrypto.decrypt(
                         bos.toByteArray(), pass.toCharArray());
+                    try { KeepAlive.evictAll(act); } catch (Exception ignored) {}
                     try {
                         ActivityManager am = (ActivityManager)
                             act.getSystemService(Context.ACTIVITY_SERVICE);

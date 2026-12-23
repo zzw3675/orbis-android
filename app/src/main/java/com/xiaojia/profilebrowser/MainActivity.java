@@ -250,6 +250,9 @@ public class MainActivity extends Activity {
                 + "编辑/复制账号/复制节点/删除。新建时选平台自动填网址，节点链接粘贴自动识别。\n\n"
                 + "网页里点下载链接、长按图片保存到相册、长按链接下载文件，"
                 + "下载走本环境节点并带登录态。\n\n"
+                + "切到别的账号或回管理台，老环境默认保活 3 个、30 分钟，"
+                + "切回来页面原样恢复不刷新；时长和个数在「保活设置」里调，"
+                + "内存紧张时自动回收最旧的。\n\n"
                 + "同时最多开 8 个环境。指纹微扰默认关。常规 WebView 隔离，不碰底层。\n\n"
                 + "闪退过的话，点下面「崩溃日志」能看最近崩溃原因（已脱敏，不含节点/订阅/密码），"
                 + "复制发给小葭就能定位。", 14, ui.text);
@@ -257,12 +260,118 @@ public class MainActivity extends Activity {
         ui.pad(msg, this, 20, 14, 20, 18);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
-            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.9", msg,
+            .setView(ui.dialogShell(this, "Ova · 多账号隔离浏览器 v0.4.12", msg,
                 ui.headerBtn(this, "崩溃日志", 0, v -> { holder[0].dismiss(); crashLogDialog(); }),
+                ui.headerBtn(this, "保活设置", 0, v -> { holder[0].dismiss(); keepAliveDialog(); }),
                 ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
             .create();
         holder[0] = dlg;
         ui.showTop(this, dlg);
+    }
+    /** 保活设置：切账号后老环境留多久、留几个。点选项即保存生效，
+        超出新上限的后台保活立刻回收。默认 3 个、30 分钟。 */
+    void keepAliveDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setBackgroundColor(ui.bg);
+        ui.pad(form, this, 20, 6, 20, 16);
+        Runnable[] rebuild = new Runnable[1];
+        rebuild[0] = () -> {
+            form.removeAllViews();
+            KeepAlive.Settings st = KeepAlive.loadSettings(this);
+            TextView intro = ui.tv(this,
+                "切到别的账号或回管理台后，老环境页面留着，切回来不重新刷新。"
+                + "留得越久、越多，越占内存；系统内存紧张时会自动回收最旧的，"
+                + "登录态不受影响。", 13.5f, ui.sub);
+            intro.setLineSpacing(0, 1.45f);
+            form.addView(intro);
+            form.addView(keepAliveLabel("保活时长（切走后多久回收）"));
+            int[] mins = {0, 5, 15, 30, 60, -1};
+            String[] minNames = {"不保活", "5 分钟", "15 分钟", "30 分钟", "1 小时", "一直"};
+            LinearLayout minRow = chipRow();
+            for (int i = 0; i < mins.length; i++) {
+                final int m = mins[i];
+                minRow.addView(settingChip(minNames[i], st.minutes == m, v -> {
+                    KeepAlive.Settings ns = KeepAlive.loadSettings(this);
+                    ns.minutes = m; KeepAlive.saveSettings(this, ns);
+                    KeepAlive.enforce(this, null); render(); rebuild[0].run();
+                    toast(m == 0 ? "已关保活，切走即关（旧行为）"
+                        : "保活时长已设为" + (m < 0 ? "一直" : m + " 分钟"));
+                }));
+            }
+            form.addView(minRow);
+            form.addView(keepAliveLabel("最多保活环境数（含当前打开的）"));
+            int[] counts = {1, 2, 3, 4, 6, 8};
+            LinearLayout cntRow = chipRow();
+            for (int n : counts) {
+                cntRow.addView(settingChip(n + " 个", st.count == n, v -> {
+                    KeepAlive.Settings ns = KeepAlive.loadSettings(this);
+                    ns.count = n; KeepAlive.saveSettings(this, ns);
+                    KeepAlive.enforce(this, null); render(); rebuild[0].run();
+                    toast("最多保活 " + n + " 个环境");
+                }));
+            }
+            form.addView(cntRow);
+            int kept = KeepAlive.entries(this).size();
+            TextView cur = ui.tv(this, kept == 0
+                ? "当前没有保活中的环境。"
+                : "当前保活中 " + kept + " 个环境（列表里标「保活中」）。",
+                13, ui.sub);
+            LinearLayout.LayoutParams curLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            curLp.topMargin = ui.dp(this, 16); cur.setLayoutParams(curLp);
+            form.addView(cur);
+            if (kept > 0) {
+                TextView clear = ui.bold(this, "关闭全部保活环境（释放内存）", 13.5f, ui.danger);
+                clear.setGravity(Gravity.CENTER);
+                clear.setBackground(ui.ripple(ui.chip, 12, this));
+                ui.pad(clear, this, 12, 11, 12, 11);
+                LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clLp.topMargin = ui.dp(this, 12); clear.setLayoutParams(clLp);
+                clear.setOnClickListener(v -> {
+                    KeepAlive.evictAll(this); render(); rebuild[0].run();
+                    toast("保活环境已全部关闭");
+                });
+                form.addView(clear);
+            }
+        };
+        rebuild[0].run();
+        AlertDialog[] holder = new AlertDialog[1];
+        AlertDialog dlg = new AlertDialog.Builder(this)
+            .setView(ui.dialogShell(this, "保活设置", form,
+                ui.headerBtn(this, "好", 1, v -> holder[0].dismiss())))
+            .create();
+        holder[0] = dlg;
+        ui.showTop(this, dlg);
+    }
+    TextView keepAliveLabel(String t) {
+        TextView lb = ui.bold(this, t, 12.5f, ui.sub);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = ui.dp(this, 16); lp.bottomMargin = ui.dp(this, 8);
+        lb.setLayoutParams(lp);
+        return lb;
+    }
+    LinearLayout chipRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        return row;
+    }
+    TextView settingChip(String t, boolean on, View.OnClickListener l) {
+        TextView c = ui.tv(this, t, 13, on ? Color.WHITE : ui.sub);
+        if (on) c.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        c.setGravity(Gravity.CENTER);
+        c.setBackground(on ? ui.ripple(ui.chipOn, 15, this)
+                           : ui.roundStroke(ui.card, ui.line, 15, this));
+        if (!on) ui.pressable(c, 15, this);
+        ui.pad(c, this, 4, 8, 4, 8);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        lp.rightMargin = ui.dp(this, 6); c.setLayoutParams(lp);
+        c.setOnClickListener(l);
+        return c;
     }
     boolean match(Store.Env e) {
         if (!"全部".equals(platformFilter) && !platformFilter.equals(BrowserActivity.platformOf(e))) return false;
@@ -424,6 +533,15 @@ public class MainActivity extends Activity {
             tlp.leftMargin = ui.dp(this, 8); tag.setLayoutParams(tlp);
             line1.addView(tag);
         }
+        if (KeepAlive.isKept(this, e.id)) {
+            TextView kept = ui.bold(this, "保活中", 10.5f, ui.accent);
+            kept.setBackground(ui.round(ui.accentSoft, 8, this));
+            ui.pad(kept, this, 7, 2, 7, 2);
+            LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            klp.leftMargin = ui.dp(this, 8); kept.setLayoutParams(klp);
+            line1.addView(kept);
+        }
         List<Store.Env> shared = sharedSamePlatform(e);
         if (!shared.isEmpty()) {
             TextView warn = ui.bold(this, "⚠ 共用IP ×" + (shared.size() + 1), 10.5f, Color.WHITE);
@@ -524,9 +642,14 @@ public class MainActivity extends Activity {
     }
     void menu(Store.Env e) {
         boolean hasAccount = e.account != null && !e.account.trim().isEmpty();
-        String[] items = hasAccount
-            ? new String[]{"打开", "编辑", "复制账号", "复制其他环境的节点到这里", "删除"}
-            : new String[]{"打开", "编辑", "复制其他环境的节点到这里", "删除"};
+        boolean kept = KeepAlive.isKept(this, e.id);
+        List<String> itemList = new ArrayList<>();
+        itemList.add("打开"); itemList.add("编辑");
+        if (hasAccount) itemList.add("复制账号");
+        itemList.add("复制其他环境的节点到这里");
+        if (kept) itemList.add("关闭保活环境");
+        itemList.add("删除");
+        String[] items = itemList.toArray(new String[0]);
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dlg = new AlertDialog.Builder(this)
             .setCustomTitle(ui.dialogHeader(this, e.name.isEmpty() ? "环境" : e.name,
@@ -537,6 +660,10 @@ public class MainActivity extends Activity {
                 else if ("编辑".equals(item)) edit(e);
                 else if ("复制账号".equals(item)) copyAccount(e);
                 else if ("复制其他环境的节点到这里".equals(item)) copyNodeFrom(e);
+                else if ("关闭保活环境".equals(item)) {
+                    KeepAlive.evict(this, e.id); render();
+                    toast("已关闭「" + e.name + "」的保活");
+                }
                 else confirmDelete(e);
             }).create();
         holder[0] = dlg;
@@ -575,6 +702,7 @@ public class MainActivity extends Activity {
             .setView(ui.dialogShell(this, "删除环境「" + e.name + "」?", msg,
                 ui.headerBtn(this, "取消", 0, v -> holder[0].dismiss()),
                 ui.headerBtn(this, "删除", 2, v -> {
+                    KeepAlive.evict(this, e.id);
                     envs.remove(e); Store.save(this, envs); render(); holder[0].dismiss();
                 })))
             .create();
@@ -595,16 +723,8 @@ public class MainActivity extends Activity {
     }
     void toast(String m) { Toast.makeText(this, m, Toast.LENGTH_SHORT).show(); }
     void openEnv(Store.Env e) {
-        int slot = Math.abs(e.slot) % 8;
-        Class<?> cls;
-        try { cls = Class.forName("com.xiaojia.profilebrowser.Env" + slot + "Activity"); }
-        catch (Exception ex) { cls = BrowserActivity.class; }
-        Intent it = new Intent(this, cls);
-        it.putExtra("id", e.id); it.putExtra("name", e.name); it.putExtra("account", e.account);
-        it.putExtra("node", e.node); it.putExtra("proxy", e.proxy);
-        it.putExtra("url", e.url); it.putExtra("fingerprint", e.fingerprint);
-        it.putExtra("seed", e.seed); it.putExtra("slot", slot);
-        startActivity(it);
+        // 保活中的环境拉回前台不重载；没保活的冷启动
+        startActivity(KeepAlive.envIntent(this, e));
     }
     EditText field(LinearLayout p, String label, String val, String hint) {
         TextView t = ui.bold(this, label, 12.5f, ui.sub);
@@ -1353,6 +1473,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume() {
         super.onResume();
+        KeepAlive.enforce(this, null); // 到期/超量的后台保活回收
         envs = Store.load(this); // 验IP写回的出口IP等
         if (list != null) render();
     }

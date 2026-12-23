@@ -36,6 +36,27 @@ public class BrowserActivity extends Activity {
     View topBar, addrBar, footBar, footLineView; TextView fullBtn;
     boolean immersive;
     int proxyGen; // 切换节点时递增，旧的启动线程结果作废
+    int slot; boolean resumed; TextView nameTv, accBtn;
+    android.content.BroadcastReceiver evictReceiver;
+    // 保活到期自回收：切到后台后按设置时长计时，到期关本环境释放内存
+    final Runnable keepAliveExpiry = new Runnable() {
+        @Override public void run() {
+            if (resumed || isFinishing() || isDestroyed()) return;
+            // 设置可能中途改过：按当前时长和切走时间重新核对，没到期就续计时
+            int minutes = KeepAlive.loadSettings(BrowserActivity.this).minutes;
+            if (minutes < 0) return; // 改成一直保活
+            if (minutes > 0) {
+                KeepAlive.Entry e = KeepAlive.entry(BrowserActivity.this, envId);
+                long last = e == null ? 0 : e.lastActive;
+                long remain = last + minutes * 60000L - System.currentTimeMillis();
+                if (remain > 1000) {
+                    flushHandler.postDelayed(this, remain);
+                    return;
+                }
+            }
+            finish();
+        }
+    };
     // 页面连接看门狗：主框架长时间没加载完就弹重试/切节点，不无限转圈
     boolean pageFinished; String loadingUrl; int connDialogGen = -1;
     final Runnable loadWatchdog = () -> {
@@ -79,7 +100,7 @@ public class BrowserActivity extends Activity {
         startUrl = it.getStringExtra("url"); if (startUrl == null || startUrl.isEmpty()) startUrl = "https://hark.com";
         fingerprint = it.getBooleanExtra("fingerprint", false);
         seed = it.getLongExtra("seed", 1);
-        int slot = it.getIntExtra("slot", 0);
+        slot = it.getIntExtra("slot", 0);
         localPort = 18100 + slot;
         // 必须在任何 WebView 创建前调用，且每进程只能调一次。
         // 环境进程被系统缓存复用时（返回管理台再进、深色模式切换重建等）
@@ -95,23 +116,14 @@ public class BrowserActivity extends Activity {
                 if (!it.getBooleanExtra("suffixRetry", false)) {
                     Intent again = new Intent(getIntent());
                     again.putExtra("suffixRetry", true);
-                    again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(again);
-                    finish();
-                    new android.os.Handler(getMainLooper()).postDelayed(
-                        () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+                    relaunchViaTrampoline(again);
                     return;
                 }
                 suffixEnvId = envId;
             }
         } else if (!suffixEnvId.equals(envId)) {
             CrashLog.record(this, "环境进程复用冲突 suffix=" + suffixEnvId + " env=" + envId, null);
-            Intent again = new Intent(getIntent());
-            again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(again);
-            finish();
-            new android.os.Handler(getMainLooper()).postDelayed(
-                () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+            relaunchViaTrampoline(new Intent(getIntent()));
             return;
         }
 
@@ -136,7 +148,7 @@ public class BrowserActivity extends Activity {
         back.setBackground(ui.ripple(Color.TRANSPARENT, 20, this));
         back.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(this,42), ui.dp(this,44)));
         back.setContentDescription("返回管理台");
-        back.setOnClickListener(v -> finish());
+        back.setOnClickListener(v -> goManagement());
         bar.addView(back);
         TextView av = ui.bold(this,
             envName.substring(0, 1).toUpperCase(java.util.Locale.ROOT), 15, Color.WHITE);
@@ -149,7 +161,7 @@ public class BrowserActivity extends Activity {
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setLayoutParams(new LinearLayout.LayoutParams(0,
             ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView nameTv = ui.bold(this, envName, 15, ui.text);
+        nameTv = ui.bold(this, envName, 15, ui.text);
         nameTv.setSingleLine(true);
         nameTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         titles.addView(nameTv);
@@ -172,7 +184,7 @@ public class BrowserActivity extends Activity {
         titles.addView(statusRow);
         bar.addView(titles);
         if (!envAccount.isEmpty()) {
-            TextView accBtn = ui.tv(this, "⧉ " + envAccount, 12, ui.accent);
+            accBtn = ui.tv(this, "⧉ " + envAccount, 12, ui.accent);
             accBtn.setSingleLine(true);
             accBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
             accBtn.setGravity(Gravity.CENTER);
@@ -420,7 +432,7 @@ public class BrowserActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(frame);
         setTitle(name == null ? "环境" : name);
-
+        registerEvictReceiver();
         setupProxyAndLoad(startUrl);
     }
     TextView toolBtn(Ui ui, String t, View.OnClickListener l) {
@@ -469,8 +481,8 @@ public class BrowserActivity extends Activity {
     }
     void moreMenu() {
         String[] items = envAccount.isEmpty()
-            ? new String[]{"切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台"}
-            : new String[]{"复制账号", "切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台"};
+            ? new String[]{"切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台（保活）", "关闭本环境（释放保活）"}
+            : new String[]{"复制账号", "切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台（保活）", "关闭本环境（释放保活）"};
         android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
         android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
             .setCustomTitle(ui.dialogHeader(this, envName,
@@ -492,7 +504,8 @@ public class BrowserActivity extends Activity {
                     try { startActivity(new Intent(
                         android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)); }
                     catch (Exception e) { toast("打不开系统下载记录，文件在相册或 Download/Ova 里"); }
-                } else finish();
+                } else if ("关闭本环境（释放保活）".equals(item)) finish();
+                else goManagement();
             }).create();
         holder[0] = dlg;
         ui.showTop(this, dlg);
@@ -507,18 +520,87 @@ public class BrowserActivity extends Activity {
         toast("切换到「" + e.name + "」");
         openOther(e);
     }
+    /** 切到别的环境：本环境保活留着（进程/WebView/页面状态都不销毁），
+        切回来直接恢复不刷新；保活关了才按旧行为切走即关。
+        同槽位的目标环境会走 onNewIntent 顶掉本环境（槽位进程只能绑一个）。 */
     void openOther(Store.Env e) {
-        int slot = Math.abs(e.slot) % 8;
-        Class<?> cls;
-        try { cls = Class.forName("com.xiaojia.profilebrowser.Env" + slot + "Activity"); }
-        catch (Exception ex) { cls = BrowserActivity.class; }
-        Intent it = new Intent(this, cls);
-        it.putExtra("id", e.id); it.putExtra("name", e.name); it.putExtra("account", e.account);
-        it.putExtra("node", e.node); it.putExtra("proxy", e.proxy);
-        it.putExtra("url", e.url); it.putExtra("fingerprint", e.fingerprint);
-        it.putExtra("seed", e.seed); it.putExtra("slot", slot);
-        flushLoginState(); // 切环境前先落盘，同槽位复用会杀本进程
-        startActivity(it); finish();
+        flushLoginState(); // 切环境前先落盘
+        startActivity(KeepAlive.envIntent(this, e));
+        if (!KeepAlive.enabled(this)) finish();
+    }
+    /** 回管理台：本环境保活留着，下次点进来页面原样恢复。 */
+    void goManagement() {
+        flushLoginState();
+        startActivity(KeepAlive.mainIntent(this));
+        if (!KeepAlive.enabled(this)) finish();
+    }
+    /** 同槽位换环境/数据目录冲突：旧进程必须先死，交给主进程中转延迟打开。 */
+    void relaunchViaTrampoline(Intent target) {
+        flushLoginState();
+        EnvLaunchReceiver.launchLater(this, target);
+        finish();
+        new android.os.Handler(getMainLooper()).postDelayed(
+            () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+    }
+    void registerEvictReceiver() {
+        if (evictReceiver != null) return;
+        evictReceiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context c, Intent it) {
+                // 保活到期/超量/内存紧张被回收：只关后台的自己，前台不误伤
+                if (envId != null && envId.equals(it.getStringExtra("id"))
+                        && !resumed && !isFinishing() && !isDestroyed())
+                    finish();
+            }
+        };
+        android.content.IntentFilter f =
+            new android.content.IntentFilter(KeepAlive.ACTION_EVICT);
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            registerReceiver(evictReceiver, f, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(evictReceiver, f);
+    }
+    /** 保活实例被拉回前台：同环境不重载页面（这正是保活的意义）；
+        管理台里改过节点/起始网址才按新设置走；同槽位换了别的环境
+        则顶掉本进程冷启动新环境。 */
+    @Override protected void onNewIntent(Intent it) {
+        super.onNewIntent(it);
+        String newId = it.getStringExtra("id");
+        if (newId == null || !newId.equals(envId)) {
+            relaunchViaTrampoline(new Intent(it));
+            return;
+        }
+        String oldStart = startUrl, oldNode = nodeLink, oldProxy = proxy;
+        setIntent(it);
+        envName = it.getStringExtra("name");
+        if (envName == null || envName.trim().isEmpty()) envName = "环境";
+        envAccount = it.getStringExtra("account");
+        if (envAccount == null) envAccount = "";
+        envAccount = envAccount.trim();
+        nodeLink = it.getStringExtra("node"); proxy = it.getStringExtra("proxy");
+        startUrl = it.getStringExtra("url");
+        if (startUrl == null || startUrl.isEmpty()) startUrl = "https://hark.com";
+        fingerprint = it.getBooleanExtra("fingerprint", false);
+        seed = it.getLongExtra("seed", 1);
+        if (nameTv != null) nameTv.setText(envName);
+        setTitle(envName);
+        if (accBtn != null) {
+            accBtn.setText("⧉ " + envAccount);
+            accBtn.setVisibility(envAccount.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+        boolean nodeChanged = !eq(oldNode, nodeLink) || !eq(oldProxy, proxy);
+        if (nodeChanged) {
+            // 管理台改了节点：停旧 sing-box 按新节点重连当前页
+            flushLoginState();
+            proxyGen++;
+            if (singbox != null) { singbox.destroy(); singbox = null; }
+            String cur = web == null ? null : web.getUrl();
+            setupProxyAndLoad(cur == null || cur.isEmpty() ? startUrl : cur);
+        } else if (!eq(oldStart, startUrl)) {
+            setupProxyAndLoad(startUrl);
+        }
+        // 否则什么都不做：页面原样恢复，不刷新
+    }
+    static boolean eq(String a, String b) {
+        return (a == null ? "" : a.trim()).equals(b == null ? "" : b.trim());
     }
     void setStatus(String text, int dotColor) {
         status.setText(text);
@@ -983,7 +1065,8 @@ public class BrowserActivity extends Activity {
         String[] names = new String[others.size()];
         for (int i = 0; i < others.size(); i++) {
             Store.Env e = others.get(i);
-            names[i] = e.name + (e.account.isEmpty() ? "" : " · " + e.account);
+            names[i] = e.name + (e.account.isEmpty() ? "" : " · " + e.account)
+                + (KeepAlive.isKept(this, e.id) ? "（保活中，切回不刷新）" : "");
         }
         android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
         android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
@@ -1385,6 +1468,8 @@ public class BrowserActivity extends Activity {
         if (code == KeyEvent.KEYCODE_BACK && customView != null) { exitFullscreen(); return true; }
         if (code == KeyEvent.KEYCODE_BACK && web != null && web.canGoBack()) { web.goBack(); return true; }
         if (code == KeyEvent.KEYCODE_BACK && immersive) { toggleFullscreen(false); return true; }
+        // 退到管理台但保活本环境，切回来不刷新（保活关了 goManagement 内会关）
+        if (code == KeyEvent.KEYCODE_BACK) { goManagement(); return true; }
         return super.onKeyDown(code, e);
     }
     /** 所有退出路径（返回管理台/更多菜单/系统返回键/切环境）统一先落盘。 */
@@ -1393,17 +1478,48 @@ public class BrowserActivity extends Activity {
         super.finish();
     }
     @Override protected void onPause() {
-        // 切后台/切出去：系统可能回收进程，先落盘再暂停 WebView。
-        // web.onPause() 会暂停页面 JS 定时器/连接重试，后台期间连接
-        // 本来就推进不了，看门狗同步暂停计时，免得回来误报超时。
+        // 切到别的账号/回管理台/切后台：先落盘（登录态不受保活影响）。
+        // 保活开着时不 web.onPause()：页面 JS/连接保持，切回来原样
+        // 恢复不刷新；保活关了按旧行为暂停 WebView。
+        // 看门狗同步暂停计时，免得回来误报连接超时。
+        resumed = false;
         flushLoginState();
         flushHandler.removeCallbacks(periodicFlush);
         flushHandler.removeCallbacks(loadWatchdog);
-        if (web != null) { try { web.onPause(); } catch (Exception ignored) {} }
+        if (web != null && !KeepAlive.enabled(this)) {
+            try { web.onPause(); } catch (Exception ignored) {}
+        }
         super.onPause();
+    }
+    @Override protected void onStop() {
+        super.onStop();
+        if (isFinishing() || isDestroyed()) return;
+        // 登记保活并按设置时长计时，到期自回收释放内存
+        KeepAlive.registerBackground(this, envId, slot);
+        flushHandler.removeCallbacks(keepAliveExpiry);
+        int minutes = KeepAlive.loadSettings(this).minutes;
+        if (minutes > 0)
+            flushHandler.postDelayed(keepAliveExpiry, minutes * 60000L);
+    }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (resumed || isFinishing()) return;
+        // 系统内存紧张：保活让路。严重时全回收；一般紧张只留最近用的一个。
+        if (level >= TRIM_MEMORY_MODERATE) finish();
+        else if (level >= TRIM_MEMORY_BACKGROUND
+                && KeepAlive.backgroundRank(this, envId) > 0) finish();
+    }
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        if (!resumed && !isFinishing()
+                && KeepAlive.backgroundRank(this, envId) > 0) finish();
     }
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
+        flushHandler.removeCallbacks(keepAliveExpiry);
+        KeepAlive.registerForeground(this, envId, slot);
+        KeepAlive.enforce(this, envId); // 超量/到期的后台保活回收最旧的
         // 必须与 onPause 的 web.onPause() 成对恢复，否则页面 JS 定时器
         // 一直停着，SPA 会永远停在「正在连接」。
         if (web != null) { try { web.onResume(); } catch (Exception ignored) {} }
@@ -1416,6 +1532,12 @@ public class BrowserActivity extends Activity {
     }
     @Override protected void onDestroy() {
         flushLoginState();
+        flushHandler.removeCallbacks(keepAliveExpiry);
+        KeepAlive.unregister(this, envId);
+        if (evictReceiver != null) {
+            try { unregisterReceiver(evictReceiver); } catch (Exception ignored) {}
+            evictReceiver = null;
+        }
         flushHandler.removeCallbacks(delayedFlush);
         flushHandler.removeCallbacks(periodicFlush);
         flushHandler.removeCallbacks(loadWatchdog);
