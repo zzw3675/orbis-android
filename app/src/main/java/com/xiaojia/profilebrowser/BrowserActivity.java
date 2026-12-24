@@ -70,6 +70,19 @@ public class BrowserActivity extends Activity {
     // 靠 WebSocket/SSE 长连接 + iframe。WebView 默认 UA 带 wv 标记、
     // 不支持新窗口、注入钩子都可能让预览一直「正在加载浏览器任务」。
     boolean museCompat; boolean museWarned;
+    // 诊断日志：控制台/子资源错误/请求主机以前全被吞，预览卡住无从查起
+    final java.util.List<String> diagLog =
+        java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    final java.util.Set<String> diagHosts =
+        java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+    WebView popupWeb; FrameLayout popupBox; String diagJsResult;
+    void logDiag(String m) {
+        synchronized (diagLog) {
+            diagLog.add(new java.text.SimpleDateFormat("HH:mm:ss",
+                java.util.Locale.ROOT).format(new java.util.Date()) + " " + m);
+            while (diagLog.size() > 60) diagLog.remove(0);
+        }
+    }
     static boolean isMuseUrl(String url) {
         if (url == null) return false;
         try {
@@ -88,7 +101,8 @@ public class BrowserActivity extends Activity {
                     museWarned = true;
                     showConnProblem("云浏览器预览没加载出来",
                         "Muse 页面打开了，但浏览器任务预览 20 秒还没出来。"
-                        + "\n多半是当前节点长连接不稳。换个节点，或重试刷新页面。",
+                        + "\n换个节点，或重试刷新。还不行点底栏「更多→云浏览器诊断」"
+                        + "跑一次，结果复制发给小葭。",
                         web.getUrl() == null ? startUrl : web.getUrl());
                 }
             });
@@ -120,7 +134,7 @@ public class BrowserActivity extends Activity {
         再同步 flush Cookie。只 flush Cookie 不够，Hark 等 SPA 的登录
         token 常在 localStorage/IndexedDB，异步写没落盘就杀进程必掉登录。 */
     void prepareLeave() {
-        try { if (web != null) web.onPause(); } catch (Exception ignored) {}
+        try { if (web != null && !museCompat) web.onPause(); } catch (Exception ignored) {}
         flushLoginState();
     }
 
@@ -301,6 +315,24 @@ public class BrowserActivity extends Activity {
         s.setDatabaseEnabled(true); s.setSupportZoom(true); s.setBuiltInZoomControls(true);
         s.setDisplayZoomControls(false); s.setLoadWithOverviewMode(true); s.setUseWideViewPort(true);
         s.setMediaPlaybackRequiresUserGesture(false);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setLoadsImagesAutomatically(true); s.setBlockNetworkImage(false);
+        s.setBlockNetworkLoads(false); s.setGeolocationEnabled(true);
+        // ServiceWorker：默认开，但显式放行内容访问+缓存，防预览 SW 被拦
+        try {
+            android.webkit.ServiceWorkerController swc =
+                android.webkit.ServiceWorkerController.getInstance();
+            swc.getServiceWorkerWebSettings().setAllowContentAccess(true);
+            swc.getServiceWorkerWebSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+            swc.setServiceWorkerClient(new android.webkit.ServiceWorkerClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(
+                        WebResourceRequest r) {
+                    if (r != null && r.getUrl() != null && r.getUrl().getHost() != null)
+                        diagHosts.add(r.getUrl().getHost());
+                    return null; // 默认网络行为，只记录不拦截
+                }
+            });
+        } catch (Exception e) { logDiag("ServiceWorker 设置失败: " + e.getMessage()); }
         s.setAllowFileAccess(true); s.setAllowContentAccess(true);
         // 新窗口支持：window.open/target=_blank 以前静默失败，
         // Muse 预览/控制浏览器可能走新窗口。onCreateWindow 里同页打开。
@@ -344,8 +376,14 @@ public class BrowserActivity extends Activity {
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest req,
                     WebResourceError err) {
-                // 只管主框架：子资源（图片/脚本）失败不弹窗打扰
-                if (req == null || !req.isForMainFrame()) return;
+                if (req != null && !req.isForMainFrame()) {
+                    // 子资源失败不弹窗，但记进诊断日志（预览 WS/iframe 资源常死在这）
+                    if (museCompat && req.getUrl() != null)
+                        logDiag("子资源失败 " + req.getUrl() + " "
+                            + (err == null ? "" : err.getDescription()));
+                    return;
+                }
+                if (req == null) return;
                 pageFinished = true;
                 flushHandler.removeCallbacks(loadWatchdog);
                 progress.setVisibility(View.GONE);
@@ -355,6 +393,26 @@ public class BrowserActivity extends Activity {
                     "连接失败" + (desc.isEmpty() || "null".equals(desc) ? "" : "：" + desc)
                     + "\n可能是节点出口不通。可以重试、换个节点，或继续等。",
                     url);
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(
+                    WebView v, WebResourceRequest r) {
+                // 只记录请求主机（诊断用，看预览到底连了哪些域名），不拦截
+                try {
+                    if (r != null && r.getUrl() != null && r.getUrl().getHost() != null)
+                        diagHosts.add(r.getUrl().getHost());
+                } catch (Exception ignored) {}
+                return null;
+            }
+            @Override public void onReceivedHttpError(WebView v,
+                    WebResourceRequest r, WebResourceResponse resp) {
+                if (r != null && r.getUrl() != null && resp != null
+                        && (r.isForMainFrame() || museCompat))
+                    logDiag("HTTP " + resp.getStatusCode() + " " + r.getUrl());
+            }
+            @Override public void onReceivedSslError(WebView v,
+                    android.webkit.SslErrorHandler h, android.net.http.SslError e) {
+                logDiag("SSL 错误 " + (e == null ? "" : e.getUrl() + " code=" + e.getPrimaryError()));
+                if (h != null) h.cancel();
             }
             // 渲染进程崩溃（内存不足/页面太重最常见）：默认行为是整进程被杀=闪退。
             // 这里接住，保存当前网址后重建本环境页面恢复，不退回桌面。
@@ -402,22 +460,93 @@ public class BrowserActivity extends Activity {
             }
             @Override public boolean onCreateWindow(WebView v, boolean dialog,
                     boolean userGesture, android.os.Message resultMsg) {
-                // 新窗口在当前环境同页打开（登录态/节点不变），
-                // 以前不支持多窗口，window.open 直接没反应。
-                WebView tmp = new WebView(BrowserActivity.this);
-                tmp.setWebViewClient(new WebViewClient() {
-                    @Override public boolean shouldOverrideUrlLoading(
+                // 真弹窗：旧版临时 WebView 同页打开，opener/postMessage 全断，
+                // 预览若靠弹窗通信必卡。现在同环境内叠一层真 WebView，
+                // 设置与主页面一致，window.close 能关，登录态/节点不变。
+                logDiag("onCreateWindow dialog=" + dialog + " gesture=" + userGesture);
+                closePopup();
+                WebView pop = new WebView(BrowserActivity.this);
+                WebSettings ps = pop.getSettings();
+                ps.setJavaScriptEnabled(true); ps.setDomStorageEnabled(true);
+                ps.setDatabaseEnabled(true); ps.setSupportMultipleWindows(true);
+                ps.setJavaScriptCanOpenWindowsAutomatically(true);
+                ps.setMediaPlaybackRequiresUserGesture(false);
+                ps.setGeolocationEnabled(true);
+                ps.setMixedContentMode(museCompat
+                    ? WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    : WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+                try { ps.setUserAgentString(web.getSettings().getUserAgentString()); }
+                catch (Exception ignored) {}
+                CookieManager.getInstance().setAcceptThirdPartyCookies(pop, true);
+                pop.setWebViewClient(new WebViewClient() {
+                    @Override public WebResourceResponse shouldInterceptRequest(
                             WebView vv, WebResourceRequest r) {
+                        try {
+                            if (r != null && r.getUrl() != null
+                                    && r.getUrl().getHost() != null)
+                                diagHosts.add(r.getUrl().getHost());
+                        } catch (Exception ignored) {}
+                        return null;
+                    }
+                    @Override public void onReceivedError(WebView vv,
+                            WebResourceRequest r, WebResourceError e) {
                         if (r != null && r.getUrl() != null)
-                            web.loadUrl(r.getUrl().toString());
-                        return true;
+                            logDiag("弹窗资源失败 " + r.getUrl() + " "
+                                + (e == null ? "" : e.getDescription()));
                     }
                 });
+                pop.setWebChromeClient(new WebChromeClient() {
+                    @Override public void onCloseWindow(WebView vv) { closePopup(); }
+                    @Override public boolean onConsoleMessage(ConsoleMessage m) {
+                        if (m != null) logDiag("弹窗console[" + m.messageLevel()
+                            + "] " + m.message());
+                        return true;
+                    }
+                    @Override public void onGeolocationPermissionsShowPrompt(
+                            String origin, GeolocationPermissions.Callback cb) {
+                        if (cb != null) cb.invoke(origin, true, false);
+                    }
+                    @Override public void onPermissionRequest(PermissionRequest r) {
+                        runOnUiThread(() -> handlePerm(r));
+                    }
+                });
+                popupWeb = pop;
+                popupBox = new FrameLayout(BrowserActivity.this);
+                popupBox.setBackgroundColor(Color.BLACK);
+                TextView close = ui.bold(BrowserActivity.this, "✕ 关闭弹窗", 14, Color.WHITE);
+                close.setGravity(Gravity.CENTER);
+                close.setBackground(ui.round(0xFF333333, 18, BrowserActivity.this));
+                ui.pad(close, BrowserActivity.this, 14, 8, 14, 8);
+                FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.gravity = Gravity.TOP | Gravity.END;
+                clp.topMargin = ui.dp(BrowserActivity.this, 10);
+                clp.rightMargin = ui.dp(BrowserActivity.this, 10);
+                close.setOnClickListener(x -> closePopup());
+                popupBox.addView(pop, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                popupBox.addView(close, clp);
+                ((ViewGroup) getWindow().getDecorView()).addView(popupBox,
+                    new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
                 WebView.WebViewTransport t =
                     (WebView.WebViewTransport) resultMsg.obj;
-                t.setWebView(tmp);
+                t.setWebView(pop);
                 resultMsg.sendToTarget();
                 return true;
+            }
+            @Override public void onCloseWindow(WebView v) { closePopup(); }
+            @Override public boolean onConsoleMessage(ConsoleMessage m) {
+                if (m != null && (museCompat
+                        || m.messageLevel() == ConsoleMessage.MessageLevel.ERROR))
+                    logDiag("console[" + m.messageLevel() + "] " + m.message()
+                        + " @" + m.sourceId() + ":" + m.lineNumber());
+                return true;
+            }
+            @Override public void onGeolocationPermissionsShowPrompt(
+                    String origin, GeolocationPermissions.Callback cb) {
+                // 以前没实现=默认拒绝，预览/站点要定位直接死
+                if (cb != null) cb.invoke(origin, true, false);
             }
             @Override public void onPermissionRequest(PermissionRequest req) {
                 runOnUiThread(() -> handlePerm(req));
@@ -461,6 +590,7 @@ public class BrowserActivity extends Activity {
         web.setDownloadListener((url, ua, disposition, mime, len) ->
             startDownload(url, disposition, mime, false));
         web.addJavascriptInterface(new BlobBridge(), "OvaBlob");
+        web.addJavascriptInterface(new DiagBridge(), "OvaDiag");
         // 长按图片/链接菜单：保存图片到相册、复制链接、下载链接文件。
         // 只接管图片和链接，其余（选文字等）放行系统默认。
         web.setOnLongClickListener(v -> {
@@ -564,10 +694,131 @@ public class BrowserActivity extends Activity {
             android.content.ClipData.newPlainText("account", envAccount));
         toast("账号已复制，登录时粘贴即可");
     }
+    void closePopup() {
+        if (popupBox != null) {
+            try { ((ViewGroup) getWindow().getDecorView()).removeView(popupBox); }
+            catch (Exception ignored) {}
+            popupBox = null;
+        }
+        if (popupWeb != null) {
+            try { popupWeb.stopLoading(); popupWeb.destroy(); }
+            catch (Exception ignored) {}
+            popupWeb = null;
+        }
+    }
+    /** 云浏览器诊断：当前环境一键测 WS/WebRTC/Cookie/SW/特性+请求主机+控制台，
+        结果可复制发回。预览卡住时在卡住的页面上跑最准。 */
+    void runDiagnostics() {
+        toast("诊断中，约 10 秒…");
+        diagJsResult = null;
+        String js = "(function(){var out=[];function L(k,v){out.push(k+': '+v);}"
+            + "L('页面',location.href);L('UA',navigator.userAgent);"
+            + "L('安全上下文',window.isSecureContext);"
+            + "L('WebSocket',typeof WebSocket);L('EventSource',typeof EventSource);"
+            + "L('RTCPeerConnection',typeof RTCPeerConnection);"
+            + "L('ServiceWorker','serviceWorker' in navigator);"
+            + "L('Worker',typeof Worker);L('SharedWorker',typeof SharedWorker);"
+            + "L('VideoDecoder(WebCodecs)',typeof VideoDecoder);"
+            + "L('OffscreenCanvas',typeof OffscreenCanvas);"
+            + "L('mediaDevices',!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia));"
+            + "try{L('UA品牌',(navigator.userAgentData?navigator.userAgentData.brands.map(function(b){return b.brand+'/'+b.version;}).join(','):'无'));}catch(e){L('UA品牌','err '+e);}"
+            + "try{document.cookie='ova_diag=1;path=/;SameSite=Lax';"
+            + "L('Cookie读写',document.cookie.indexOf('ova_diag=1')>=0?'正常':'失败');}catch(e){L('Cookie读写','err '+e);}"
+            + "try{localStorage.setItem('ova_diag','1');L('localStorage',localStorage.getItem('ova_diag')==='1'?'正常':'失败');}catch(e){L('localStorage','err '+e);}"
+            + "try{var f=[].slice.call(document.querySelectorAll('iframe')).map(function(x){return x.src||'(无src)';});"
+            + "L('iframe('+f.length+')',f.join(' | ')||'无');}catch(e){}"
+            + "try{var hs={};performance.getEntriesByType('resource').forEach(function(r){try{hs[new URL(r.name).host]=1;}catch(e){}});"
+            + "L('页面资源主机',Object.keys(hs).join(', ')||'无');}catch(e){}"
+            + "var done=0;function fin(){if(++done>=3){try{OvaDiag.report(out.join('\\n'));}catch(e){}}}"
+            + "function wsTest(url){var t0=Date.now(),fin1=false;"
+            + "try{var ws=new WebSocket(url);"
+            + "var to=setTimeout(function(){if(!fin1){fin1=true;L('WS '+url,'超时8s');try{ws.close();}catch(e){}fin();}},8000);"
+            + "ws.onopen=function(){if(!fin1){fin1=true;clearTimeout(to);"
+            + "L('WS '+url,'连通 '+(Date.now()-t0)+'ms');try{ws.close();}catch(e){}fin();}};"
+            + "ws.onerror=function(){if(!fin1){fin1=true;clearTimeout(to);"
+            + "L('WS '+url,'失败 '+(Date.now()-t0)+'ms');fin();}};"
+            + "}catch(e){L('WS '+url,'异常 '+e);fin();}}"
+            + "wsTest('wss://echo.websocket.org/');"
+            + "wsTest('wss://ws.postman-echo.com/raw');"
+            + "(function(){try{var pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});"
+            + "var types={},fin1=false;pc.createDataChannel('d');"
+            + "pc.onicecandidate=function(e){if(e.candidate){var m=/typ (\\w+)/.exec(e.candidate.candidate);"
+            + "if(m)types[m[1]]=1;}else if(!fin1){fin1=true;"
+            + "L('WebRTC ICE候选',Object.keys(types).join(',')||'无');fin();}};"
+            + "pc.createOffer().then(function(o){return pc.setLocalDescription(o);})"
+            + ".catch(function(e){if(!fin1){fin1=true;L('WebRTC ICE','异常 '+e);fin();}});"
+            + "setTimeout(function(){if(!fin1){fin1=true;"
+            + "L('WebRTC ICE候选(6s)',Object.keys(types).join(',')||'无(UDP可能不通)');fin();}},6000);"
+            + "}catch(e){L('WebRTC ICE','异常 '+e);fin();}})();"
+            + "return 'started';})()";
+        try { web.evaluateJavascript(js, null); }
+        catch (Exception e) { logDiag("诊断JS注入失败 " + e.getMessage()); }
+        new Thread(() -> {
+            StringBuilder nb = new StringBuilder();
+            try {
+                android.content.pm.PackageInfo wv =
+                    WebView.getCurrentWebViewPackage();
+                nb.append("WebView内核: ").append(wv == null ? "未知"
+                    : wv.packageName + " " + wv.versionName).append("\n");
+            } catch (Exception ignored) {}
+            nb.append("环境: ").append(envName).append(" 节点: ")
+              .append(nodeLink != null && !nodeLink.trim().isEmpty()
+                  ? currentNodeLabel() : (proxy != null && !proxy.trim().isEmpty()
+                      ? "手填代理" : "直连")).append("\n");
+            String err = probeOne("https://muse.ai/", envProxy());
+            nb.append("原生探 muse.ai: ").append(err == null ? "通" : "失败 " + err).append("\n");
+            try {
+                IpRisk.Result r = IpRisk.query(envProxy());
+                nb.append("出口IP: ").append(r.ip).append(" ").append(r.region).append("\n");
+            } catch (Exception e) { nb.append("出口IP: 查询失败\n"); }
+            // 等 JS 结果（WS/ICE 最长约 8 秒）
+            for (int i = 0; i < 30 && diagJsResult == null; i++) {
+                try { Thread.sleep(500); } catch (Exception ignored) {}
+            }
+            StringBuilder all = new StringBuilder(nb);
+            all.append(diagJsResult == null
+                ? "页面内检测: 无结果（页面JS可能已卡死）\n" : diagJsResult + "\n");
+            synchronized (diagHosts) {
+                all.append("请求过的主机: ")
+                   .append(diagHosts.isEmpty() ? "无记录" : String.join(", ", diagHosts))
+                   .append("\n");
+            }
+            synchronized (diagLog) {
+                all.append("最近日志:\n");
+                if (diagLog.isEmpty()) all.append("(无)\n");
+                else for (String l : diagLog) all.append(l).append("\n");
+            }
+            String text = all.toString();
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                TextView tv = ui.tv(this, text, 12.5f, ui.text);
+                tv.setLineSpacing(0, 1.4f); tv.setTextIsSelectable(true);
+                ui.pad(tv, this, 18, 12, 18, 16);
+                ScrollView sv = new ScrollView(this); sv.addView(tv);
+                new android.app.AlertDialog.Builder(this)
+                    .setTitle("云浏览器诊断结果")
+                    .setView(sv)
+                    .setPositiveButton("复制结果", (d, w) -> {
+                        android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager)
+                            getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(
+                            android.content.ClipData.newPlainText("diag", text));
+                        toast("诊断结果已复制，发给小葭看");
+                    })
+                    .setNegativeButton("关闭", null)
+                    .show();
+            });
+        }).start();
+    }
+    public class DiagBridge {
+        @android.webkit.JavascriptInterface
+        public void report(String text) { diagJsResult = text; }
+    }
     void moreMenu() {
         String[] items = envAccount.isEmpty()
-            ? new String[]{"切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台（保活）", "关闭本环境（释放保活）"}
-            : new String[]{"复制账号", "切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "复制当前网址", "系统下载记录", "回管理台（保活）", "关闭本环境（释放保活）"};
+            ? new String[]{"切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "云浏览器诊断", "复制当前网址", "系统下载记录", "回管理台（保活）", "关闭本环境（释放保活）"}
+            : new String[]{"复制账号", "切换 IP / 节点", "切换环境", "全屏 / 退出全屏", "清缓存（保留登录态）", "云浏览器诊断", "复制当前网址", "系统下载记录", "回管理台（保活）", "关闭本环境（释放保活）"};
         android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
         android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
             .setCustomTitle(ui.dialogHeader(this, envName,
@@ -579,6 +830,7 @@ public class BrowserActivity extends Activity {
                 else if ("切换环境".equals(item)) switchEnv();
                 else if ("全屏 / 退出全屏".equals(item)) toggleFullscreen(!immersive);
                 else if ("清缓存（保留登录态）".equals(item)) { web.clearCache(true); toast("缓存已清（登录态保留）"); }
+                else if ("云浏览器诊断".equals(item)) runDiagnostics();
                 else if ("复制当前网址".equals(item)) {
                     android.content.ClipboardManager cm =
                         (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
@@ -1555,6 +1807,7 @@ public class BrowserActivity extends Activity {
         return null;
     }
     @Override public boolean onKeyDown(int code, KeyEvent e) {
+        if (code == KeyEvent.KEYCODE_BACK && popupWeb != null) { closePopup(); return true; }
         if (code == KeyEvent.KEYCODE_BACK && customView != null) { exitFullscreen(); return true; }
         if (code == KeyEvent.KEYCODE_BACK && web != null && web.canGoBack()) { web.goBack(); return true; }
         if (code == KeyEvent.KEYCODE_BACK && immersive) { toggleFullscreen(false); return true; }
@@ -1651,6 +1904,7 @@ public class BrowserActivity extends Activity {
             try { pendingPerm.deny(); } catch (Exception ignored) {}
             pendingPerm = null;
         }
+        closePopup();
         if (singbox != null) { singbox.destroy(); singbox = null; }
         if (web != null) {
             try {

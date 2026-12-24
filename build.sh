@@ -13,7 +13,7 @@ rm -rf build && mkdir -p build/classes build/gen
 "$BT/aapt2" link -o build/base.apk -I "$AJAR" -R build/res.zip \
   --manifest app/src/main/AndroidManifest.xml \
   --java build/gen --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 24 --version-name 0.4.15
+  --version-code 25 --version-name 0.4.16
 # 编译
 find app/src/main/java -name '*.java' > build/sources.txt
 javac -encoding UTF-8 -source 17 -target 17 -cp "$AJAR:app/libs/webkit.jar" \
@@ -35,7 +35,7 @@ if [ ! -f debug.keystore ]; then
 fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android \
-  --out "$HOME/workspace/your_files/ova-android-v0.4.15.apk" build/app-aligned.apk
-"$BT/apksigner" verify "$HOME/workspace/your_files/ova-android-v0.4.15.apk" && echo SIGN_OK
-"$BT/aapt2" dump badging "$HOME/workspace/your_files/ova-android-v0.4.15.apk" | head -5
-ls -lh "$HOME/workspace/your_files/ova-android-v0.4.15.apk"
+  --out "$HOME/workspace/your_files/ova-android-v0.4.16.apk" build/app-aligned.apk
+"$BT/apksigner" verify "$HOME/workspace/your_files/ova-android-v0.4.16.apk" && echo SIGN_OK
+"$BT/aapt2" dump badging "$HOME/workspace/your_files/ova-android-v0.4.16.apk" | head -5
+ls -lh "$HOME/workspace/your_files/ova-android-v0.4.16.apk"
