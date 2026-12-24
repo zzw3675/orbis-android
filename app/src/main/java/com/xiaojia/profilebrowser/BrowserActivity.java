@@ -66,6 +66,33 @@ public class BrowserActivity extends Activity {
             + "可以重试、换个节点，或继续等一会儿。",
             loadingUrl == null ? startUrl : loadingUrl);
     };
+    // Muse 云浏览器预览兼容：muse.ai 页面内嵌浏览器任务预览，
+    // 靠 WebSocket/SSE 长连接 + iframe。WebView 默认 UA 带 wv 标记、
+    // 不支持新窗口、注入钩子都可能让预览一直「正在加载浏览器任务」。
+    boolean museCompat; boolean museWarned;
+    static boolean isMuseUrl(String url) {
+        if (url == null) return false;
+        try {
+            String h = new java.net.URI(url).getHost();
+            return h != null && (h.equals("muse.ai") || h.endsWith(".muse.ai"));
+        } catch (Exception e) { return url.contains("muse.ai"); }
+    }
+    final Runnable musePreviewWatchdog = () -> {
+        if (!museCompat || museWarned || isFinishing() || isDestroyed() || web == null) return;
+        web.evaluateJavascript(
+            "(function(){try{var t=document.body?document.body.innerText:'';"
+            + "return (t.indexOf('正在加载浏览器任务')>=0||t.indexOf('正在准备浏览器预览')>=0)?'stuck':'ok';}"
+            + "catch(e){return 'ok';}})()",
+            v -> {
+                if (v != null && v.contains("stuck") && !museWarned) {
+                    museWarned = true;
+                    showConnProblem("云浏览器预览没加载出来",
+                        "Muse 页面打开了，但浏览器任务预览 20 秒还没出来。"
+                        + "\n多半是当前节点长连接不稳。换个节点，或重试刷新页面。",
+                        web.getUrl() == null ? startUrl : web.getUrl());
+                }
+            });
+    };
     static String suffixEnvId; // 本进程已绑定的数据目录环境（setDataDirectorySuffix 每进程只能调一次）
     static int renderCrashes; // 本进程渲染崩溃次数，防恢复死循环
     static int activityGen; // 本进程 Activity 代次：延迟杀进程前核对，防误杀快速重进的新会话
@@ -275,6 +302,20 @@ public class BrowserActivity extends Activity {
         s.setDisplayZoomControls(false); s.setLoadWithOverviewMode(true); s.setUseWideViewPort(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setAllowFileAccess(true); s.setAllowContentAccess(true);
+        // 新窗口支持：window.open/target=_blank 以前静默失败，
+        // Muse 预览/控制浏览器可能走新窗口。onCreateWindow 里同页打开。
+        s.setSupportMultipleWindows(true);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        // 混合内容兼容模式（https 页嵌 http/ws 预览资源不直接拦死）
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        try { s.setSafeBrowsingEnabled(false); } catch (Exception ignored) {}
+        // UA 去掉 WebView 的 wv/Version 标记，按 Chrome 呈现，
+        // 免得站点把 WebView 当低能力客户端降级长连接预览。
+        try {
+            String ua = s.getUserAgentString();
+            if (ua != null) s.setUserAgentString(
+                ua.replace("; wv", "").replaceAll("Version/[0-9.]+ ", ""));
+        } catch (Exception ignored) {}
         web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
@@ -283,7 +324,19 @@ public class BrowserActivity extends Activity {
                 progress.setVisibility(View.VISIBLE);
                 progress.setIndeterminate(true);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
-                injectBlobHook(v);
+                museCompat = isMuseUrl(url);
+                if (museCompat) {
+                    // muse.ai 兼容：放行混合内容预览资源、第三方 Cookie，
+                    // 不注入 blob 钩子（防干扰预览长连接/iframe）
+                    v.getSettings().setMixedContentMode(
+                        WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(v, true);
+                    museWarned = false;
+                } else {
+                    v.getSettings().setMixedContentMode(
+                        WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+                    injectBlobHook(v);
+                }
                 // 连接看门狗：主框架 25 秒没加载完弹重试/切节点，不无限转圈
                 pageFinished = false; loadingUrl = url;
                 flushHandler.removeCallbacks(loadWatchdog);
@@ -326,8 +379,14 @@ public class BrowserActivity extends Activity {
                 flushHandler.removeCallbacks(loadWatchdog);
                 progress.setVisibility(View.GONE);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
-                if (fingerprint) v.evaluateJavascript(Fingerprint.script(seed), null);
-                injectBlobHook(v);
+                if (museCompat) {
+                    // 兼容模式关指纹扰动与 blob 注入；预览卡住 20 秒给提示
+                    flushHandler.removeCallbacks(musePreviewWatchdog);
+                    flushHandler.postDelayed(musePreviewWatchdog, 20000);
+                } else {
+                    if (fingerprint) v.evaluateJavascript(Fingerprint.script(seed), null);
+                    injectBlobHook(v);
+                }
                 // 登录跳转完成即落盘；SPA 随后写 token 再延迟落一次
                 flushLoginState();
                 flushHandler.removeCallbacks(delayedFlush);
@@ -340,6 +399,25 @@ public class BrowserActivity extends Activity {
                 progress.setVisibility(View.VISIBLE);
                 progress.setIndeterminate(false);
                 progress.setProgress(p);
+            }
+            @Override public boolean onCreateWindow(WebView v, boolean dialog,
+                    boolean userGesture, android.os.Message resultMsg) {
+                // 新窗口在当前环境同页打开（登录态/节点不变），
+                // 以前不支持多窗口，window.open 直接没反应。
+                WebView tmp = new WebView(BrowserActivity.this);
+                tmp.setWebViewClient(new WebViewClient() {
+                    @Override public boolean shouldOverrideUrlLoading(
+                            WebView vv, WebResourceRequest r) {
+                        if (r != null && r.getUrl() != null)
+                            web.loadUrl(r.getUrl().toString());
+                        return true;
+                    }
+                });
+                WebView.WebViewTransport t =
+                    (WebView.WebViewTransport) resultMsg.obj;
+                t.setWebView(tmp);
+                resultMsg.sendToTarget();
+                return true;
             }
             @Override public void onPermissionRequest(PermissionRequest req) {
                 runOnUiThread(() -> handlePerm(req));
@@ -1498,7 +1576,8 @@ public class BrowserActivity extends Activity {
         flushLoginState();
         flushHandler.removeCallbacks(periodicFlush);
         flushHandler.removeCallbacks(loadWatchdog);
-        if (web != null && !KeepAlive.enabled(this)) {
+        // muse.ai 长连接预览：切后台也不暂停 JS，免得回来预览僵住
+        if (web != null && !KeepAlive.enabled(this) && !museCompat) {
             try { web.onPause(); } catch (Exception ignored) {}
         }
         super.onPause();
@@ -1562,6 +1641,7 @@ public class BrowserActivity extends Activity {
         flushHandler.removeCallbacks(delayedFlush);
         flushHandler.removeCallbacks(periodicFlush);
         flushHandler.removeCallbacks(loadWatchdog);
+        flushHandler.removeCallbacks(musePreviewWatchdog);
         proxyGen++; // 作废在跑的启动线程
         if (fileCallback != null) {
             try { fileCallback.onReceiveValue(null); } catch (Exception ignored) {}
