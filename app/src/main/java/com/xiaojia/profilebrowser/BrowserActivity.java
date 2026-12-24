@@ -12,6 +12,7 @@ import android.view.ViewGroup;
 import android.widget.*;
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
+import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -308,6 +309,7 @@ public class BrowserActivity extends Activity {
         });
 
         web = new WebView(this);
+        installBlobHookEarly(web);
         web.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         WebSettings s = web.getSettings();
@@ -358,12 +360,16 @@ public class BrowserActivity extends Activity {
                 if (!urlBox.hasFocus()) urlBox.setText(url);
                 museCompat = isMuseUrl(url);
                 if (museCompat) {
-                    // muse.ai 兼容：放行混合内容预览资源、第三方 Cookie，
-                    // 不注入 blob 钩子（防干扰预览长连接/iframe）
+                    // muse.ai 兼容：放行混合内容预览资源、第三方 Cookie。
+                    // blob 缓存钩子照常注入（v0.4.15/16 关掉它导致 Muse
+                    // 图片保存回归：下载 blob 被站点立刻 revoke，fetch/XHR
+                    // 全挂）。钩子只是被动缓存 Blob 引用，不改 revoke 语义、
+                    // 不碰长连接/iframe，预览不受影响；指纹扰动仍关。
                     v.getSettings().setMixedContentMode(
                         WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                     CookieManager.getInstance().setAcceptThirdPartyCookies(v, true);
                     museWarned = false;
+                    injectBlobHook(v);
                 } else {
                     v.getSettings().setMixedContentMode(
                         WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
@@ -438,7 +444,9 @@ public class BrowserActivity extends Activity {
                 progress.setVisibility(View.GONE);
                 if (!urlBox.hasFocus()) urlBox.setText(url);
                 if (museCompat) {
-                    // 兼容模式关指纹扰动与 blob 注入；预览卡住 20 秒给提示
+                    // 兼容模式关指纹扰动（blob 缓存钩子保留，见上）；
+                    // 预览卡住 20 秒给提示
+                    injectBlobHook(v);
                     flushHandler.removeCallbacks(musePreviewWatchdog);
                     flushHandler.postDelayed(musePreviewWatchdog, 20000);
                 } else {
@@ -466,6 +474,7 @@ public class BrowserActivity extends Activity {
                 logDiag("onCreateWindow dialog=" + dialog + " gesture=" + userGesture);
                 closePopup();
                 WebView pop = new WebView(BrowserActivity.this);
+                installBlobHookEarly(pop);
                 WebSettings ps = pop.getSettings();
                 ps.setJavaScriptEnabled(true); ps.setDomStorageEnabled(true);
                 ps.setDatabaseEnabled(true); ps.setSupportMultipleWindows(true);
@@ -1166,22 +1175,39 @@ public class BrowserActivity extends Activity {
             } catch (Exception ignored) {}
         }
     }
-    /** 钩住 URL.createObjectURL 缓存 Blob 本体（上限 30 个，旧的淘汰）。
+    /** blob 缓存钩子脚本：钩住 URL.createObjectURL 缓存 Blob 本体。
         站点下载流程常是 create → a.click() → 立刻 revoke，DownloadListener
         拿到 blob 地址时它已经死了，fetch 必挂；缓存里留着 Blob 引用，
-        revoke 后照样能读。只缓存不改站点语义，revoke 照常执行。 */
-    void injectBlobHook(WebView v) {
+        revoke 后照样能读。只缓存不改站点语义，revoke 照常执行，
+        不碰 WebSocket/iframe，Muse 云浏览器预览不受影响。
+        淘汰策略：上限 60 个，优先淘汰非图片（预览截图/临时 blob 很多，
+        别把要保存的图片挤掉），图片最后才淘汰。 */
+    static final String BLOB_HOOK_JS = "(function(){try{"
+        + "if(window.__ovaHooked)return;window.__ovaHooked=1;"
+        + "window.__ovaBlobs=new Map();"
+        + "var co=URL.createObjectURL.bind(URL);"
+        + "URL.createObjectURL=function(o){var u=co(o);try{"
+        + "if(o&&o.size>0&&o.size<314572800){window.__ovaBlobs.set(u,o);"
+        + "while(window.__ovaBlobs.size>60){var del=null;"
+        + "for(var e of window.__ovaBlobs){"
+        + "if(!e[1].type||e[1].type.indexOf('image/')!==0){del=e[0];break;}}"
+        + "if(del===null)del=window.__ovaBlobs.keys().next().value;"
+        + "window.__ovaBlobs.delete(del);}}}catch(e){}return u;};"
+        + "}catch(e){}})();";
+    /** 文档最开始就装钩子（页面脚本跑之前），SPA 里任何时候 create 的
+        blob 都能缓存到；只靠 onPageStarted/Finished 注入有竞态，
+        页面先 create 的图片 blob 会漏。内核不支持时退回注入方式。 */
+    void installBlobHookEarly(WebView v) {
         try {
-            v.evaluateJavascript("(function(){try{"
-                + "if(window.__ovaHooked)return;window.__ovaHooked=1;"
-                + "window.__ovaBlobs=new Map();"
-                + "var co=URL.createObjectURL.bind(URL);"
-                + "URL.createObjectURL=function(o){var u=co(o);try{"
-                + "if(o&&o.size>0&&o.size<314572800){window.__ovaBlobs.set(u,o);"
-                + "while(window.__ovaBlobs.size>30){var k=window.__ovaBlobs.keys().next().value;"
-                + "window.__ovaBlobs.delete(k);}}}catch(e){}return u;};"
-                + "}catch(e){}})();", null);
-        } catch (Exception ignored) {}
+            if (WebViewFeature.isFeatureSupported(
+                    WebViewFeature.DOCUMENT_START_SCRIPT))
+                WebViewCompat.addDocumentStartJavaScript(v, BLOB_HOOK_JS,
+                    java.util.Collections.singleton("*"));
+        } catch (Exception e) { logDiag("blob 钩子早装失败: " + e.getMessage()); }
+    }
+    void injectBlobHook(WebView v) {
+        try { v.evaluateJavascript(BLOB_HOOK_JS, null); }
+        catch (Exception ignored) {}
     }
     /** 页面内保存：缓存 Blob → canvas 导出已显示图片 → fetch 多模式 →
         XHR，分块 base64 经 JS 桥落盘。桥用一次性 token 守门。 */
@@ -1219,6 +1245,18 @@ public class BrowserActivity extends Activity {
             + "b=good(await new Promise(r=>c.toBlob(r,'image/png')),'canvas');}"
             + "else errs.push('canvas:页面里没找到这张图');"
             + "}catch(e){errs.push('canvas:'+e.message);}}"
+            // 2b) 跨域图 canvas 被污染时，带 CORS 重新加载一份再导出
+            + "if(!b&&U.indexOf('http')===0){try{"
+            + "b=good(await new Promise((res,rej)=>{const im=new Image();"
+            + "im.crossOrigin='anonymous';"
+            + "im.onload=()=>{try{const c=document.createElement('canvas');"
+            + "c.width=im.naturalWidth;c.height=im.naturalHeight;"
+            + "c.getContext('2d').drawImage(im,0,0);"
+            + "c.toBlob(x=>x?res(x):rej(new Error('导出空')),'image/png');"
+            + "}catch(e){rej(e);}};"
+            + "im.onerror=()=>rej(new Error('CORS 加载失败'));"
+            + "im.src=U+(U.indexOf('?')>=0?'&':'?')+'ova_cors=1';}),'cors图');"
+            + "}catch(e){errs.push('cors图:'+e.message);}}"
             // 3) fetch：带登录态优先，模式逐级降级（CORS 拦时换模式再试）
             + "if(!b){const opts=[{credentials:'include',mode:'cors'},"
             + "{credentials:'include'},{credentials:'same-origin'},"
