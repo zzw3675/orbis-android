@@ -36,6 +36,9 @@ public class BrowserActivity extends Activity {
     FrameLayout fullscreenBox;
     View topBar, addrBar, footBar, footLineView; TextView fullBtn;
     boolean immersive;
+    // 全屏悬浮「切换环境」按钮：全屏时顶/底栏都藏了，切换按钮单独
+    // 悬浮常驻（可拖动，位置按屏幕比例记住，各环境进程共用一份）
+    TextView fsSwapBtn;
     int proxyGen; // 切换节点时递增，旧的启动线程结果作废
     int slot; boolean resumed; TextView nameTv, accBtn;
     android.content.BroadcastReceiver evictReceiver;
@@ -538,6 +541,7 @@ public class BrowserActivity extends Activity {
                 ((ViewGroup) getWindow().getDecorView()).addView(popupBox,
                     new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
+                updateFsSwapVisibility(); // 全屏时悬浮切换按钮压到弹窗上面
                 WebView.WebViewTransport t =
                     (WebView.WebViewTransport) resultMsg.obj;
                 t.setWebView(pop);
@@ -591,6 +595,8 @@ public class BrowserActivity extends Activity {
                     new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                // 网页视频全屏同样单独显示悬浮切换环境按钮
+                updateFsSwapVisibility();
             }
             @Override public void onHideCustomView() { exitFullscreen(); }
         });
@@ -655,6 +661,7 @@ public class BrowserActivity extends Activity {
         frame.addView(root, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(frame);
+        createFsSwapBtn();
         setTitle(name == null ? "环境" : name);
         registerEvictReceiver();
         setupProxyAndLoad(startUrl);
@@ -675,7 +682,8 @@ public class BrowserActivity extends Activity {
         b.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         b.setOnClickListener(l); return b;
     }
-    /** 全屏切换：藏顶栏/地址栏/底栏+系统栏，网页占满；边缘划屏退出。 */
+    /** 全屏切换：藏顶栏/地址栏/底栏，网页占满；边缘划屏退出。
+        切换环境按钮不跟着藏——全屏时单独悬浮常驻，方便直接换账号。 */
     void toggleFullscreen(boolean on) {
         immersive = on;
         int vis = on ? View.GONE : View.VISIBLE;
@@ -684,10 +692,148 @@ public class BrowserActivity extends Activity {
         if (footBar != null) footBar.setVisibility(vis);
         if (footLineView != null) footLineView.setVisibility(vis);
         ui.setImmersive(this, on);
-        if (on) toast("已全屏，从屏幕上/下边缘划一下退出");
+        updateFsSwapVisibility();
+        if (on) toast("已全屏，点悬浮「切换环境」换账号，边缘划一下退出");
+    }
+    /** 全屏悬浮切换按钮：只在全屏（藏栏全屏/网页视频全屏）时显示，
+        非全屏顶栏本来就有 ▦，不重复占地方。点=选环境，长按=切下一个，
+        按住拖动可挪位置（记住，下次全屏还在那）。 */
+    void createFsSwapBtn() {
+        TextView b = ui.bold(this, "▦ 切换环境", 13.5f, Color.WHITE);
+        fsSwapBtn = b;
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(true);
+        int bg = Color.argb(228, Color.red(ui.accent),
+            Color.green(ui.accent), Color.blue(ui.accent));
+        b.setBackground(ui.ripple(bg, 24, this));
+        ui.pad(b, this, 15, 11, 15, 11);
+        b.setMinHeight(ui.dp(this, 44));
+        ui.elevate(b, this, 6);
+        b.setContentDescription("切换环境（全屏悬浮按钮，长按切下一个环境，可拖动）");
+        b.setVisibility(View.GONE);
+        b.setOnClickListener(v -> switchEnv());
+        b.setOnLongClickListener(v -> { switchNext(); return true; });
+        // 拖动与点击/长按自己分拣：挪过阈值算拖动，没挪算点/长按
+        final float[] down = new float[4]; // rawX, rawY, startLeft, startTop
+        final boolean[] moved = {false}, longFired = {false};
+        final Runnable longPress = () -> {
+            if (!moved[0]) { longFired[0] = true; b.performLongClick(); }
+        };
+        b.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    down[0] = ev.getRawX(); down[1] = ev.getRawY();
+                    down[2] = v.getLeft(); down[3] = v.getTop();
+                    moved[0] = false; longFired[0] = false;
+                    flushHandler.postDelayed(longPress, 450);
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = ev.getRawX() - down[0], dy = ev.getRawY() - down[1];
+                    if (!moved[0] && Math.hypot(dx, dy) < ui.dp(this, 8)) return true;
+                    if (!moved[0]) { moved[0] = true; flushHandler.removeCallbacks(longPress); }
+                    View parent = (View) v.getParent();
+                    if (parent == null) return true;
+                    int m = ui.dp(this, 4);
+                    int left = Math.round(down[2] + dx), top = Math.round(down[3] + dy);
+                    left = Math.max(m, Math.min(left, parent.getWidth() - v.getWidth() - m));
+                    top = Math.max(m, Math.min(top, parent.getHeight() - v.getHeight() - m));
+                    FrameLayout.LayoutParams lp =
+                        new FrameLayout.LayoutParams(v.getWidth(), v.getHeight());
+                    lp.gravity = Gravity.TOP | Gravity.START;
+                    lp.leftMargin = left; lp.topMargin = top;
+                    v.setLayoutParams(lp);
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    flushHandler.removeCallbacks(longPress);
+                    if (moved[0]) saveFsSwapPos();
+                    else if (!longFired[0]) v.performClick();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    flushHandler.removeCallbacks(longPress);
+                    return true;
+            }
+            return true;
+        });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        float[] saved = loadFsSwapPos();
+        if (saved != null) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.leftMargin = Math.round(saved[0] * dm.widthPixels);
+            lp.topMargin = Math.round(saved[1] * dm.heightPixels);
+        } else {
+            // 默认右下、抬高避开聊天输入框/发送键
+            lp.gravity = Gravity.BOTTOM | Gravity.END;
+            lp.rightMargin = ui.dp(this, 12);
+            lp.bottomMargin = ui.dp(this, 88);
+        }
+        ((ViewGroup) getWindow().getDecorView()).addView(b, lp);
+    }
+    void updateFsSwapVisibility() {
+        if (fsSwapBtn == null) return;
+        boolean show = immersive || customView != null;
+        fsSwapBtn.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) {
+            fsSwapBtn.bringToFront();
+            fsSwapBtn.post(this::clampFsSwapBtn);
+        }
+    }
+    /** 旋转/换屏后把按钮夹回屏幕内，别留在看不见的地方。 */
+    void clampFsSwapBtn() {
+        if (fsSwapBtn == null || fsSwapBtn.getParent() == null) return;
+        View parent = (View) fsSwapBtn.getParent();
+        if (parent.getWidth() <= 0 || fsSwapBtn.getWidth() <= 0) return;
+        if (!(fsSwapBtn.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams lp =
+            (FrameLayout.LayoutParams) fsSwapBtn.getLayoutParams();
+        if ((lp.gravity & Gravity.HORIZONTAL_GRAVITY_MASK) != Gravity.START
+                || (lp.gravity & Gravity.VERTICAL_GRAVITY_MASK) != Gravity.TOP) return;
+        int m = ui.dp(this, 4);
+        int left = Math.max(m, Math.min(lp.leftMargin,
+            parent.getWidth() - fsSwapBtn.getWidth() - m));
+        int top = Math.max(m, Math.min(lp.topMargin,
+            parent.getHeight() - fsSwapBtn.getHeight() - m));
+        if (left != lp.leftMargin || top != lp.topMargin) {
+            lp.leftMargin = left; lp.topMargin = top;
+            fsSwapBtn.setLayoutParams(lp);
+        }
+    }
+    File fsSwapPosFile() { return new File(getFilesDir(), "fs_swap_btn.json"); }
+    float[] loadFsSwapPos() {
+        try {
+            File f = fsSwapPosFile();
+            if (!f.exists()) return null;
+            org.json.JSONObject o = new org.json.JSONObject(new String(
+                java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+            float x = (float) o.optDouble("x", -1), y = (float) o.optDouble("y", -1);
+            if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+            return new float[]{x, y};
+        } catch (Exception e) { return null; }
+    }
+    void saveFsSwapPos() {
+        try {
+            View parent = (View) fsSwapBtn.getParent();
+            if (parent == null || parent.getWidth() <= 0 || parent.getHeight() <= 0) return;
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("x", (double) fsSwapBtn.getLeft() / parent.getWidth());
+            o.put("y", (double) fsSwapBtn.getTop() / parent.getHeight());
+            Store.writeAtomic(fsSwapPosFile(), o.toString());
+        } catch (Exception ignored) {}
+    }
+    @Override public void onConfigurationChanged(
+            android.content.res.Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        if (fsSwapBtn != null) fsSwapBtn.post(this::clampFsSwapBtn);
     }
     @Override public boolean dispatchTouchEvent(MotionEvent ev) {
-        ui.handleSwipeExitTouch(this, ev, immersive,
+        // 拖悬浮按钮不算边缘划屏退出，别拖着拖着把全屏退了
+        boolean onFsBtn = fsSwapBtn != null
+            && fsSwapBtn.getVisibility() == View.VISIBLE
+            && ev.getX() >= fsSwapBtn.getLeft() && ev.getX() <= fsSwapBtn.getRight()
+            && ev.getY() >= fsSwapBtn.getTop() && ev.getY() <= fsSwapBtn.getBottom();
+        if (!onFsBtn) ui.handleSwipeExitTouch(this, ev, immersive,
             () -> { if (immersive) toggleFullscreen(false); });
         return super.dispatchTouchEvent(ev);
     }
@@ -714,6 +860,7 @@ public class BrowserActivity extends Activity {
             catch (Exception ignored) {}
             popupWeb = null;
         }
+        updateFsSwapVisibility();
     }
     /** 云浏览器诊断：当前环境一键测 WS/WebRTC/Cookie/SW/特性+请求主机+控制台，
         结果可复制发回。预览卡住时在卡住的页面上跑最准。 */
@@ -964,6 +1111,7 @@ public class BrowserActivity extends Activity {
         fullscreenBox = null; customView = null;
         if (customCb != null) { customCb.onCustomViewHidden(); customCb = null; }
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        updateFsSwapVisibility(); // 还在藏栏全屏就留着，否则一起藏
     }
     void handlePerm(PermissionRequest req) {
         java.util.List<String> need = new java.util.ArrayList<>();
